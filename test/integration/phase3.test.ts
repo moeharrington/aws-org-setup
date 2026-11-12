@@ -41,7 +41,7 @@ const managementAccount = config.managementAccountId;
 const bucket = logBucketName(config);
 const topicArn = `arn:aws:sns:${region}:${managementAccount}:${ALERTS_TOPIC_NAME}`;
 const trailArn = `arn:aws:cloudtrail:${region}:${managementAccount}:trail/${ORGANIZATION_TRAIL_NAME}`;
-const ruleNames = ['lz-root-activity', 'lz-audit-tampering', 'lz-organization-changes', 'lz-access-analyzer-findings'];
+const ruleNames = ['lz-root-activity', 'lz-root-access', 'lz-audit-tampering', 'lz-organization-changes', 'lz-access-analyzer-findings'];
 
 const organizations = new OrganizationsClient({ region });
 const cloudformation = new CloudFormationClient({ region });
@@ -286,6 +286,10 @@ describe('phase 3: security baseline', () => {
       ['lz-root-activity', false, 'SSO user sign-in', cloudTrailEvent('aws.signin', { eventSource: 'signin.amazonaws.com', eventName: 'ConsoleLogin', eventType: 'AwsConsoleSignIn' }, 'AWS Console Sign In via CloudTrail')],
       ['lz-root-activity', false, 'AWS service acting for root', cloudTrailEvent('aws.iam', { eventSource: 'iam.amazonaws.com', eventName: 'GetRole', userIdentity: { ...root, invokedBy: 'cloudformation.amazonaws.com' } })],
       ['lz-root-activity', false, 'AWS service event attributed to root', cloudTrailEvent('aws.kms', { eventSource: 'kms.amazonaws.com', eventName: 'RotateKey', eventType: 'AwsServiceEvent', userIdentity: root })],
+      ['lz-root-access', true, 'root session for a member account', cloudTrailEvent('aws.sts', { eventSource: 'sts.amazonaws.com', eventName: 'AssumeRoot' })],
+      ['lz-root-access', true, 'root credentials management turned off', cloudTrailEvent('aws.iam', { eventSource: 'iam.amazonaws.com', eventName: 'DisableOrganizationsRootCredentialsManagement' })],
+      ['lz-root-access', false, 'role assumption', cloudTrailEvent('aws.sts', { eventSource: 'sts.amazonaws.com', eventName: 'AssumeRole', readOnly: true })],
+      ['lz-root-access', false, 'listing root access features', cloudTrailEvent('aws.iam', { eventSource: 'iam.amazonaws.com', eventName: 'ListOrganizationsFeatures', readOnly: true })],
       ['lz-audit-tampering', true, 'StopLogging', cloudTrailEvent('aws.cloudtrail', { eventSource: 'cloudtrail.amazonaws.com', eventName: 'StopLogging' })],
       ['lz-audit-tampering', true, 'log bucket policy change', cloudTrailEvent('aws.s3', { eventSource: 's3.amazonaws.com', eventName: 'PutBucketPolicy', requestParameters: { bucketName: bucket } })],
       ['lz-audit-tampering', true, 'log bucket lifecycle deleted', cloudTrailEvent('aws.s3', { eventSource: 's3.amazonaws.com', eventName: 'DeleteBucketLifecycle', requestParameters: { bucketName: bucket } })],

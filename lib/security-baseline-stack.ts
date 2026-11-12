@@ -45,10 +45,19 @@ export const ORGANIZATION_CHANGE_EVENTS = [
   'LeaveOrganization',
 ];
 
+/** The only way into a member account's root user once centralized root access is on, and turning that off. */
+export const ROOT_ACCESS_EVENTS = {
+  'sts.amazonaws.com': ['AssumeRoot'],
+  'iam.amazonaws.com': ['DisableOrganizationsRootCredentialsManagement', 'DisableOrganizationsRootSessions'],
+};
+
 /** Organization-wide audit trail with short-lived immutable logs, external access analysis and security alerts. */
 export class SecurityBaselineStack extends Stack {
   public readonly logBucket: Bucket;
-  public readonly alertRules: Record<'rootActivity' | 'auditTampering' | 'organizationChanges' | 'accessAnalyzerFindings', Rule>;
+  public readonly alertRules: Record<
+    'rootActivity' | 'rootAccess' | 'auditTampering' | 'organizationChanges' | 'accessAnalyzerFindings',
+    Rule
+  >;
 
   constructor(scope: Construct, id: string, props: SecurityBaselineStackProps) {
     super(scope, id, props);
@@ -139,6 +148,12 @@ export class SecurityBaselineStack extends Stack {
         detailType: ['AWS API Call via CloudTrail', 'AWS Console Sign In via CloudTrail'],
         detail: { userIdentity: { type: ['Root'], invokedBy: [{ exists: false }] }, eventType: [{ 'anything-but': 'AwsServiceEvent' }] },
       }),
+      rootAccess: rule(
+        'RootAccess',
+        'lz-root-access',
+        'Root session started in a member account, or centralized root access turned off',
+        apiCall({ $or: Object.entries(ROOT_ACCESS_EVENTS).map(([eventSource, eventName]) => ({ eventSource: [eventSource], eventName })) }),
+      ),
       auditTampering: rule(
         'AuditTampering',
         'lz-audit-tampering',

@@ -9,7 +9,7 @@
     "diff": "cdk diff",
     "deploy": "cdk deploy --all --require-approval broadening",
     "test": "node --import tsx --test \"test/unit/**/*.test.ts\"",
-    "test:policies": "node --import tsx --test --test-concurrency=1 \"test/policy-simulation/**/*.test.ts\"",
+    "verify:all": "npm run typecheck && npm test && AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 \"test/integration/*.test.ts\" \"test/e2e/*.test.ts\"",
     "verify:phase1": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase1.test.ts",
     "verify:phase2": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase2.test.ts",
     "verify:identity-center": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/identity-center.test.ts",
@@ -18,7 +18,8 @@
     "verify:phase4:smoke": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/cdk-smoke.test.ts",
     "verify:phase6": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase6.test.ts",
     "verify:phase8": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase8.test.ts",
-    "verify:phase8:pipeline": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/catalog-pipeline.test.ts"
+    "verify:phase8:pipeline": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/catalog-pipeline.test.ts",
+    "verify:phase9": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase9.test.ts"
   },
   "dependencies": {
     "aws-cdk-lib": "^2.276.0",

@@ -26,7 +26,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig) {
     env,
     tags,
     rootId: organization.organization.attrRootId,
-    description: 'Landing zone: SCP policy type and organization trusted service access',
+    description: 'Landing zone: SCP policy type, organization trusted service access and centralized root access',
   });
   organizationServices.addStackDependency(organization);
 

@@ -8,8 +8,11 @@ export interface OrganizationServicesStackProps extends StackProps {
   readonly rootId: string;
 }
 
-/** Services whose organization-wide features (org trail, org analyzer) need trusted access when created through the API. */
-export const TRUSTED_SERVICE_PRINCIPALS = ['cloudtrail.amazonaws.com', 'access-analyzer.amazonaws.com'];
+/** Services whose organization-wide features (org trail, org analyzer, root access) need trusted access when created through the API. */
+export const TRUSTED_SERVICE_PRINCIPALS = ['cloudtrail.amazonaws.com', 'access-analyzer.amazonaws.com', 'iam.amazonaws.com'];
+
+/** Centralized root access: member accounts have no root credentials or password recovery; root tasks go through sts:AssumeRoot. */
+export const ROOT_ACCESS_FEATURES = ['RootCredentialsManagement', 'RootSessions'];
 
 /** Organization-wide settings that have no native CloudFormation resource. */
 export class OrganizationServicesStack extends Stack {
@@ -123,9 +126,10 @@ export class OrganizationServicesStack extends Stack {
       logGroup,
     });
 
-    // No onDelete: disabling trusted access would break the org trail and org analyzer.
+    // No onDelete: disabling trusted access would break the org trail, org analyzer and centralized root access.
+    const trustedAccess = new Map<string, AwsCustomResource>();
     for (const servicePrincipal of TRUSTED_SERVICE_PRINCIPALS) {
-      new AwsCustomResource(this, `TrustedAccess-${servicePrincipal.split('.')[0]}`, {
+      const resource = new AwsCustomResource(this, `TrustedAccess-${servicePrincipal.split('.')[0]}`, {
         onCreate: {
           service: 'Organizations',
           action: 'enableAWSServiceAccess',
@@ -137,6 +141,24 @@ export class OrganizationServicesStack extends Stack {
         ]),
         logGroup,
       });
+      trustedAccess.set(servicePrincipal, resource);
+    }
+
+    // No onDelete: disabling would let member accounts recover root passwords again.
+    for (const feature of ROOT_ACCESS_FEATURES) {
+      const resource = new AwsCustomResource(this, `Organizations${feature}`, {
+        onCreate: {
+          service: 'IAM',
+          action: `enableOrganizations${feature}`,
+          parameters: {},
+          physicalResourceId: PhysicalResourceId.of(`iam-organizations-${feature}`),
+        },
+        policy: AwsCustomResourcePolicy.fromStatements([
+          new PolicyStatement({ actions: [`iam:EnableOrganizations${feature}`], resources: ['*'] }),
+        ]),
+        logGroup,
+      });
+      resource.node.addDependency(trustedAccess.get('iam.amazonaws.com')!);
     }
   }
 }

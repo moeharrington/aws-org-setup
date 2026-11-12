@@ -20,7 +20,7 @@ import {
 import { memberAccountBudgetName } from '../../lib/accounts-stack';
 import { PERMISSION_SETS } from '../../lib/identity-center-stack';
 import { buildLandingZone } from '../../lib/landing-zone';
-import { TRUSTED_SERVICE_PRINCIPALS } from '../../lib/organization-services-stack';
+import { ROOT_ACCESS_FEATURES, TRUSTED_SERVICE_PRINCIPALS } from '../../lib/organization-services-stack';
 import { CDK_BOOTSTRAP_TEMPLATE_PATH } from '../../lib/workload-baseline-stack';
 import {
   CICD_ONLY_PERMISSION_SETS,
@@ -102,7 +102,7 @@ describe('lz-organization-services', () => {
   const findCall = (action: string) => customResources.find((p) => JSON.stringify(p.Create).includes(action));
 
   test('only creates, never updates or deletes, organization settings', () => {
-    assert.equal(customResources.length, 3 + TRUSTED_SERVICE_PRINCIPALS.length);
+    assert.equal(customResources.length, 3 + TRUSTED_SERVICE_PRINCIPALS.length + ROOT_ACCESS_FEATURES.length);
     for (const props of customResources) {
       assert.equal(props.Delete, undefined);
       assert.equal(props.Update, undefined);
@@ -127,13 +127,27 @@ describe('lz-organization-services', () => {
     assert.equal(JSON.parse(props.Create).service, 'ServiceCatalog');
   });
 
-  test('enables trusted access for CloudTrail and Access Analyzer', () => {
+  test('enables trusted access for CloudTrail, Access Analyzer and IAM', () => {
     const enabled = customResources
       .filter((p) => typeof p.Create === 'string')
       .map((p) => JSON.parse(p.Create))
       .filter((call) => call.action === 'enableAWSServiceAccess')
       .map((call) => call.parameters.ServicePrincipal);
-    assert.deepEqual(enabled.sort(), ['access-analyzer.amazonaws.com', 'cloudtrail.amazonaws.com']);
+    assert.deepEqual(enabled.sort(), ['access-analyzer.amazonaws.com', 'cloudtrail.amazonaws.com', 'iam.amazonaws.com']);
+  });
+
+  test('centralizes member root access after IAM trusted access is enabled', () => {
+    const resources = template.findResources('Custom::AWS');
+    const [iamTrustedAccess] = Object.entries(resources).find(([, r]) => /iam\.amazonaws\.com/.test(JSON.stringify(r.Properties.Create)))!;
+    const calls = Object.values(resources)
+      .filter((r) => typeof r.Properties.Create === 'string')
+      .map((r) => ({ call: JSON.parse(r.Properties.Create), dependsOn: r.DependsOn ?? [] }))
+      .filter(({ call }) => call.service === 'IAM');
+    assert.deepEqual(calls.map(({ call }) => call.action).sort(), [
+      'enableOrganizationsRootCredentialsManagement',
+      'enableOrganizationsRootSessions',
+    ]);
+    for (const { call, dependsOn } of calls) assert.ok(dependsOn.includes(iamTrustedAccess), call.action);
   });
 
   test('custom resource role can only write to the root and the StackSets and Service Catalog service-linked roles', () => {
@@ -145,6 +159,7 @@ describe('lz-organization-services', () => {
     );
     for (const { a, r } of writes) {
       if (a === 'organizations:EnablePolicyType') assert.match(r, /:root\/\*/);
+      else if (/^iam:EnableOrganizationsRoot(CredentialsManagement|Sessions)$/.test(a)) continue;
       else if (a.startsWith('iam:')) {
         assert.doesNotMatch(r, /"\*"/, `${a} must be scoped`);
         for (const role of r.match(/role\/[^"]+/g)!) {
@@ -524,11 +539,12 @@ describe('lz-security-baseline', () => {
     ]);
   });
 
-  test('four alert rules publish to the shared alerts topic without changing its policy', () => {
+  test('five alert rules publish to the shared alerts topic without changing its policy', () => {
     assert.deepEqual([...rules.keys()].sort(), [
       'lz-access-analyzer-findings',
       'lz-audit-tampering',
       'lz-organization-changes',
+      'lz-root-access',
       'lz-root-activity',
     ]);
     for (const [name, rule] of rules) {
@@ -536,6 +552,21 @@ describe('lz-security-baseline', () => {
       assert.deepEqual(rule.Targets, [{ Arn: `arn:aws:sns:us-east-1:537184156408:${ALERTS_TOPIC_NAME}`, Id: 'Target0' }], name);
     }
     template.resourceCountIs('AWS::SNS::TopicPolicy', 0);
+  });
+
+  test('root access rule watches root sessions and centralized root access being turned off', () => {
+    assert.deepEqual(rules.get('lz-root-access')!.EventPattern, {
+      'detail-type': ['AWS API Call via CloudTrail'],
+      detail: {
+        $or: [
+          { eventSource: ['sts.amazonaws.com'], eventName: ['AssumeRoot'] },
+          {
+            eventSource: ['iam.amazonaws.com'],
+            eventName: ['DisableOrganizationsRootCredentialsManagement', 'DisableOrganizationsRootSessions'],
+          },
+        ],
+      },
+    });
   });
 
   test('root rule ignores AWS service actions on behalf of root', () => {
