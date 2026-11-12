@@ -1,0 +1,123 @@
+import type { App, Environment } from 'aws-cdk-lib';
+import type { LandingZoneConfig } from '../config/landing-zone';
+import { AccountsStack } from './accounts-stack';
+import { CostAlertsStack } from './cost-alerts-stack';
+import { IdentityCenterAccessStack, IdentityCenterStack } from './identity-center-stack';
+import { OrganizationServicesStack } from './organization-services-stack';
+import { OrganizationStack } from './organization-stack';
+import { SecurityBaselineStack } from './security-baseline-stack';
+import { ServiceCatalogStack } from './service-catalog-stack';
+import { ServiceControlPoliciesStack } from './service-control-policies-stack';
+import { WorkloadBaselineStack } from './workload-baseline-stack';
+
+export function buildLandingZone(app: App, config: LandingZoneConfig) {
+  const env: Environment = { account: config.managementAccountId, region: config.homeRegion };
+  const tags = { 'lz:managed-by': 'cdk' };
+
+  const organization = new OrganizationStack(app, 'lz-organization', {
+    env,
+    tags,
+    config,
+    terminationProtection: true,
+    description: 'Landing zone: AWS Organization and OU tree',
+  });
+
+  const organizationServices = new OrganizationServicesStack(app, 'lz-organization-services', {
+    env,
+    tags,
+    rootId: organization.organization.attrRootId,
+    description: 'Landing zone: SCP policy type and organization trusted service access',
+  });
+  organizationServices.addStackDependency(organization);
+
+  const costAlerts = new CostAlertsStack(app, 'lz-cost-alerts', {
+    env,
+    tags,
+    config,
+    description: 'Landing zone: alerts topic, organization budget, cost anomaly detection',
+  });
+
+  const accounts = new AccountsStack(app, 'lz-accounts', {
+    env,
+    tags,
+    config,
+    ouIds: organization.ouIds,
+    alertsTopicArn: costAlerts.alertsTopic.topicArn,
+    terminationProtection: true,
+    description: 'Landing zone: member accounts and per-account budgets',
+  });
+
+  const identityCenter = new IdentityCenterStack(app, 'lz-identity-center', {
+    env,
+    tags,
+    config,
+    description: 'Landing zone: Identity Center permission sets',
+  });
+
+  const identityCenterAccess = new IdentityCenterAccessStack(app, 'lz-identity-center-access', {
+    env,
+    tags,
+    config,
+    permissionSetArns: identityCenter.permissionSetArns,
+    accountIds: accounts.accountIds,
+    description: 'Landing zone: Identity Center user access per account',
+  });
+
+  const securityBaseline = new SecurityBaselineStack(app, 'lz-security-baseline', {
+    env,
+    tags,
+    config,
+    organizationId: organization.organization.attrId,
+    terminationProtection: true,
+    description: 'Landing zone: organization trail, log bucket, access analyzer and security alerts',
+  });
+  securityBaseline.addStackDependency(organizationServices);
+  securityBaseline.addStackDependency(costAlerts);
+
+  const workloadBaseline = new WorkloadBaselineStack(app, 'lz-workload-baseline', {
+    env,
+    tags,
+    config,
+    ouIds: organization.ouIds,
+    accountIds: accounts.accountIds,
+    terminationProtection: true,
+    description: 'Landing zone: per-team StackSets with CDK bootstrap and workload permissions boundary',
+  });
+  // Service-managed StackSets need StackSets trusted access (organization services stack).
+  workloadBaseline.addStackDependency(organizationServices);
+
+  const serviceControlPolicies = new ServiceControlPoliciesStack(app, 'lz-service-control-policies', {
+    env,
+    tags,
+    config,
+    ouIds: organization.ouIds,
+    terminationProtection: true,
+    description: 'Landing zone: service control policies for workload accounts',
+  });
+  // SCPs can only be created once the policy type is enabled on the root.
+  serviceControlPolicies.addStackDependency(organizationServices);
+
+  const serviceCatalog = new ServiceCatalogStack(app, 'lz-service-catalog', {
+    env,
+    tags,
+    config,
+    ouIds: organization.ouIds,
+    description: 'Landing zone: self-service portfolio (repository and pipeline products) shared with tooling OUs',
+  });
+  // OU shares need Service Catalog organizations access; provisioning needs the tooling baseline (launch role).
+  serviceCatalog.addStackDependency(organizationServices);
+  serviceCatalog.addStackDependency(workloadBaseline);
+
+  return {
+    organization,
+    organizationServices,
+    costAlerts,
+    accounts,
+    identityCenter,
+    identityCenterAccess,
+    securityBaseline,
+    workloadBaseline,
+    serviceControlPolicies,
+    serviceCatalog,
+  };
+}

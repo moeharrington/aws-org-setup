@@ -1,0 +1,61 @@
+{
+  "name": "aws-org-setup",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Low-cost enterprise-style AWS landing zone built with AWS CDK (TypeScript).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "synth": "cdk synth --strict",
+    "diff": "cdk diff",
+    "deploy": "cdk deploy --all --require-approval broadening",
+    "test": "node --import tsx --test \"test/unit/**/*.test.ts\"",
+    "test:policies": "node --import tsx --test --test-concurrency=1 \"test/policy-simulation/**/*.test.ts\"",
+    "verify:phase1": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase1.test.ts",
+    "verify:phase2": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase2.test.ts",
+    "verify:identity-center": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/identity-center.test.ts",
+    "verify:phase3": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase3.test.ts",
+    "verify:phase4": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase4.test.ts",
+    "verify:phase4:smoke": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/cdk-smoke.test.ts",
+    "verify:phase6": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase6.test.ts",
+    "verify:phase8": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase8.test.ts",
+    "verify:phase8:pipeline": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/catalog-pipeline.test.ts"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.276.0",
+    "constructs": "^10.8.1",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-accessanalyzer": "^3.1167.0",
+    "@aws-sdk/client-budgets": "^3.1166.0",
+    "@aws-sdk/client-cloudformation": "^3.1166.0",
+    "@aws-sdk/client-cloudtrail": "^3.1167.0",
+    "@aws-sdk/client-cloudwatch": "^3.1167.0",
+    "@aws-sdk/client-cloudwatch-logs": "^3.1167.0",
+    "@aws-sdk/client-codebuild": "^3.1167.0",
+    "@aws-sdk/client-codecommit": "^3.1167.0",
+    "@aws-sdk/client-codepipeline": "^3.1167.0",
+    "@aws-sdk/client-cost-explorer": "^3.1166.0",
+    "@aws-sdk/client-eventbridge": "^3.1167.0",
+    "@aws-sdk/client-iam": "^3.1166.0",
+    "@aws-sdk/client-identitystore": "^3.1166.0",
+    "@aws-sdk/client-kms": "^3.1167.0",
+    "@aws-sdk/client-lambda": "^3.1167.0",
+    "@aws-sdk/client-organizations": "^3.1166.0",
+    "@aws-sdk/client-s3": "^3.1167.0",
+    "@aws-sdk/client-service-catalog": "^3.1167.0",
+    "@aws-sdk/client-service-quotas": "^3.1166.0",
+    "@aws-sdk/client-sns": "^3.1166.0",
+    "@aws-sdk/client-ssm": "^3.1167.0",
+    "@aws-sdk/client-sso-admin": "^3.1166.0",
+    "@aws-sdk/client-sts": "^3.1166.0",
+    "@aws-sdk/credential-provider-sso": "^3.973.28",
+    "@types/node": "^24.0.0",
+    "aws-cdk": "^2.1148.1",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

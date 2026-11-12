@@ -1,0 +1,193 @@
+import { join } from 'node:path';
+import { CustomResource, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import { PolicyStatement, type IRole } from 'aws-cdk-lib/aws-iam';
+import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
+import { LogGroup, RetentionDays } from 'aws-cdk-lib/aws-logs';
+import {
+  CfnPortfolioPrincipalAssociation,
+  CloudFormationProduct,
+  Portfolio,
+  ProductStackHistory,
+  type ProductStack,
+} from 'aws-cdk-lib/aws-servicecatalog';
+import { Provider } from 'aws-cdk-lib/custom-resources';
+import type { Construct } from 'constructs';
+import { CATALOG_LAUNCH_ROLE_NAME, CATALOG_PORTFOLIO_NAME, type LandingZoneConfig } from '../config/landing-zone';
+import { PipelineProduct } from './catalog/pipeline-product';
+import { RepositoryProduct } from './catalog/repository-product';
+
+/** Committed product templates: a released version can't change, a template change needs a new version name. */
+export const PRODUCT_SNAPSHOT_DIRECTORY = join(__dirname, '..', 'product-stack-snapshots');
+
+/** Principal name sharing: every account the portfolio is shared with grants its Deployer role (Identity Center). */
+export const CATALOG_PROVISIONER_PATTERN = 'arn:aws:iam:::role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_Deployer_*';
+
+export const CATALOG_PRODUCTS = {
+  repository: {
+    name: 'lz-repository',
+    version: 'v1',
+    description: 'CodeCommit repository for a team application. Terminating the product keeps the repository.',
+  },
+  pipeline: {
+    name: 'lz-pipeline',
+    version: 'v1',
+    description:
+      'CI/CD for a repository with a CDK app: Dev on push, Stg and Prd after approval, optional check stages. ' +
+      'Terminating the product deletes the pipeline only.',
+  },
+} as const;
+
+/** CloudFormation has no OU share resource; Service Catalog runs one share operation per portfolio at a time. */
+const SHARE_HANDLER = `
+const sc = require('@aws-sdk/client-service-catalog');
+const client = new sc.ServiceCatalogClient({});
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function send(command) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await client.send(command);
+    } catch (error) {
+      if (error.name !== 'InvalidStateException' || attempt === 30) throw error;
+      await sleep(10000);
+    }
+  }
+}
+
+async function waitFor(token) {
+  for (;;) {
+    const status = await client.send(new sc.DescribePortfolioShareStatusCommand({ PortfolioShareToken: token }));
+    if (status.Status === 'COMPLETED') return;
+    if (status.Status === 'ERROR' || status.Status === 'COMPLETED_WITH_ERRORS') {
+      throw new Error('Portfolio share ' + status.Status + ': ' + JSON.stringify(status.ShareDetails));
+    }
+    await sleep(5000);
+  }
+}
+
+exports.handler = async (event) => {
+  const { PortfolioId, OrganizationalUnitId } = event.ResourceProperties;
+  const id = PortfolioId + '/' + OrganizationalUnitId;
+  if (event.RequestType === 'Delete') {
+    const [portfolioId, ouId] = event.PhysicalResourceId.split('/');
+    try {
+      const { PortfolioShareToken } = await send(new sc.DeletePortfolioShareCommand({
+        PortfolioId: portfolioId,
+        OrganizationNode: { Type: 'ORGANIZATIONAL_UNIT', Value: ouId },
+      }));
+      await waitFor(PortfolioShareToken);
+    } catch (error) {
+      if (error.name !== 'ResourceNotFoundException') throw error;
+    }
+    return { PhysicalResourceId: event.PhysicalResourceId };
+  }
+  // A changed portfolio or OU is a new share; CloudFormation then deletes the old one.
+  if (event.RequestType === 'Update' && event.PhysicalResourceId === id) return { PhysicalResourceId: id };
+  const { PortfolioShareToken } = await send(new sc.CreatePortfolioShareCommand({
+    PortfolioId,
+    OrganizationNode: { Type: 'ORGANIZATIONAL_UNIT', Value: OrganizationalUnitId },
+    SharePrincipals: true,
+  }));
+  await waitFor(PortfolioShareToken);
+  return { PhysicalResourceId: id };
+};
+`;
+
+export interface ServiceCatalogStackProps extends StackProps {
+  readonly config: LandingZoneConfig;
+  readonly ouIds: ReadonlyMap<string, string>;
+}
+
+/**
+ * Self-service portfolio in the management account, shared with every team's tooling OU: Deployers provision a
+ * repository and a platform-owned pipeline. Products run with the tooling account's lz-catalog-launch role.
+ */
+export class ServiceCatalogStack extends Stack {
+  readonly portfolio: Portfolio;
+  readonly productStacks: Record<keyof typeof CATALOG_PRODUCTS, ProductStack>;
+
+  constructor(scope: Construct, id: string, props: ServiceCatalogStackProps) {
+    super(scope, id, props);
+    const { config, ouIds } = props;
+
+    this.portfolio = new Portfolio(this, 'Portfolio', {
+      displayName: CATALOG_PORTFOLIO_NAME,
+      providerName: 'Platform team',
+      description: 'Landing zone self-service: repositories and CI/CD pipelines for team tooling accounts',
+    });
+
+    this.productStacks = {
+      repository: new RepositoryProduct(this, 'RepositoryProduct'),
+      pipeline: new PipelineProduct(this, 'PipelineProduct'),
+    };
+
+    let launchRole: IRole | undefined;
+    for (const [key, definition] of Object.entries(CATALOG_PRODUCTS) as [keyof typeof CATALOG_PRODUCTS, (typeof CATALOG_PRODUCTS)[keyof typeof CATALOG_PRODUCTS]][]) {
+      const history = new ProductStackHistory(this, `${definition.name}-history`, {
+        productStack: this.productStacks[key],
+        currentVersionName: definition.version,
+        currentVersionLocked: true,
+        directory: PRODUCT_SNAPSHOT_DIRECTORY,
+      });
+      const product = new CloudFormationProduct(this, definition.name, {
+        productName: definition.name,
+        owner: 'Platform team',
+        description: definition.description,
+        productVersions: [history.currentVersion()],
+      });
+      this.portfolio.addProduct(product);
+      // The launch role name must exist in this account too; the first call creates it (without permissions).
+      if (launchRole) this.portfolio.setLocalLaunchRole(product, launchRole);
+      else launchRole = this.portfolio.setLocalLaunchRoleName(product, CATALOG_LAUNCH_ROLE_NAME);
+    }
+
+    const provisioners = new CfnPortfolioPrincipalAssociation(this, 'DeployerAccess', {
+      portfolioId: this.portfolio.portfolioId,
+      principalArn: CATALOG_PROVISIONER_PATTERN,
+      principalType: 'IAM_PATTERN',
+    });
+
+    const logGroup = new LogGroup(this, 'CustomResourceLogs', {
+      retention: RetentionDays.ONE_WEEK,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    const shareHandler = new Function(this, 'PortfolioShareHandler', {
+      description: 'Landing zone: shares the self-service portfolio with an OU',
+      runtime: Runtime.NODEJS_22_X,
+      architecture: Architecture.ARM_64,
+      handler: 'index.handler',
+      code: Code.fromInline(SHARE_HANDLER),
+      timeout: Duration.minutes(10),
+      logGroup,
+    });
+    shareHandler.addToRolePolicy(
+      new PolicyStatement({
+        actions: ['servicecatalog:CreatePortfolioShare', 'servicecatalog:DeletePortfolioShare'],
+        resources: [this.portfolio.portfolioArn],
+      }),
+    );
+    // Service Catalog checks the OU with the caller's credentials.
+    shareHandler.addToRolePolicy(
+      new PolicyStatement({
+        actions: ['servicecatalog:DescribePortfolioShareStatus', 'organizations:Describe*', 'organizations:List*'],
+        resources: ['*'],
+      }),
+    );
+    const provider = new Provider(this, 'PortfolioShareProvider', { onEventHandler: shareHandler, logGroup });
+
+    let previous: CustomResource | undefined;
+    for (const team of config.teams) {
+      const ouId = ouIds.get(`Workloads/${team.name}/tooling`);
+      if (!ouId) throw new Error(`Team ${team.name} needs a Workloads/${team.name}/tooling OU`);
+      const share = new CustomResource(this, `Share-${team.name}`, {
+        serviceToken: provider.serviceToken,
+        resourceType: 'Custom::PortfolioOrganizationShare',
+        properties: { PortfolioId: this.portfolio.portfolioId, OrganizationalUnitId: ouId },
+      });
+      share.node.addDependency(this.portfolio, provisioners);
+      // One share operation at a time.
+      if (previous) share.node.addDependency(previous);
+      previous = share;
+    }
+  }
+}

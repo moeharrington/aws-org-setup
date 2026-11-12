@@ -1,0 +1,481 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Stack, type StackProps } from 'aws-cdk-lib';
+import { CfnStackSet } from 'aws-cdk-lib/aws-cloudformation';
+import type { Construct } from 'constructs';
+import { parse } from 'yaml';
+import {
+  CATALOG_LAUNCH_ROLE_NAME,
+  CDK_QUALIFIER,
+  PIPELINE_ARTIFACT_BUCKET_NAME,
+  PIPELINE_ENVIRONMENTS,
+  PLATFORM_PARAMETER_PREFIX,
+  WORKLOAD_BOUNDARY_NAME,
+  platformParameterName,
+  toolingBaselineStackSetName,
+  workloadBaselineStackSetName,
+  type LandingZoneConfig,
+} from '../config/landing-zone';
+
+/** Vendored, unmodified copy of the bootstrap template shipped with the CDK CLI (unit tests detect drift). */
+export const CDK_BOOTSTRAP_TEMPLATE_PATH = join(__dirname, 'templates', 'cdk-bootstrap-template.yaml');
+
+/** Roles the platform depends on; nothing running under the workload boundary may change them. */
+export const PROTECTED_ROLE_PATTERNS = [
+  `cdk-${CDK_QUALIFIER}-*`,
+  'OrganizationAccountAccessRole',
+  'aws-reserved/*',
+  'stacksets-exec-*',
+  'lz-catalog-*',
+];
+
+const accountArn = (resource: string) => ({ 'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:' + resource });
+const boundaryArn = accountArn(`policy/${WORKLOAD_BOUNDARY_NAME}`);
+
+export const WORKLOAD_BOUNDARY_STATEMENTS = [
+  { Sid: 'AllowWithinBoundary', Effect: 'Allow', Action: '*', Resource: '*' },
+  {
+    Sid: 'DenyRolesWithoutBoundary',
+    Effect: 'Deny',
+    Action: ['iam:CreateRole', 'iam:PutRolePermissionsBoundary'],
+    Resource: '*',
+    Condition: { StringNotEquals: { 'iam:PermissionsBoundary': boundaryArn } },
+  },
+  {
+    Sid: 'DenyBoundaryRemoval',
+    Effect: 'Deny',
+    Action: ['iam:DeleteRolePermissionsBoundary', 'iam:DeleteUserPermissionsBoundary'],
+    Resource: '*',
+  },
+  {
+    Sid: 'DenyBoundaryChanges',
+    Effect: 'Deny',
+    Action: [
+      'iam:CreatePolicyVersion',
+      'iam:DeletePolicy',
+      'iam:DeletePolicyVersion',
+      'iam:SetDefaultPolicyVersion',
+      'iam:TagPolicy',
+      'iam:UntagPolicy',
+    ],
+    Resource: boundaryArn,
+  },
+  {
+    Sid: 'DenyIamUsers',
+    Effect: 'Deny',
+    Action: ['iam:CreateUser', 'iam:CreateAccessKey', 'iam:CreateLoginProfile'],
+    Resource: '*',
+  },
+  {
+    Sid: 'ProtectPlatformRoles',
+    Effect: 'Deny',
+    Action: [
+      'iam:AttachRolePolicy',
+      'iam:DeleteRole',
+      'iam:DeleteRolePolicy',
+      'iam:DetachRolePolicy',
+      'iam:PutRolePermissionsBoundary',
+      'iam:PutRolePolicy',
+      'iam:TagRole',
+      'iam:UntagRole',
+      'iam:UpdateAssumeRolePolicy',
+      'iam:UpdateRole',
+      'iam:UpdateRoleDescription',
+    ],
+    Resource: PROTECTED_ROLE_PATTERNS.map((pattern) => accountArn(`role/${pattern}`)),
+  },
+];
+
+/** The official CDK bootstrap template plus the workload permissions boundary. */
+export function workloadBaselineTemplate(): Record<string, any> {
+  const template = parse(readFileSync(CDK_BOOTSTRAP_TEMPLATE_PATH, 'utf8'));
+  template.Description = `Landing zone workload baseline: CDK bootstrap (qualifier ${CDK_QUALIFIER}) and ${WORKLOAD_BOUNDARY_NAME}`;
+  template.Resources.WorkloadBoundary = {
+    Type: 'AWS::IAM::ManagedPolicy',
+    Properties: {
+      ManagedPolicyName: WORKLOAD_BOUNDARY_NAME,
+      Description: 'Landing zone: permissions boundary for every workload role; no unbounded roles, IAM users or platform-role changes',
+      PolicyDocument: { Version: '2012-10-17', Statement: WORKLOAD_BOUNDARY_STATEMENTS },
+    },
+  };
+  // The execution role references the boundary by name (InputPermissionsBoundary), so the order must be explicit.
+  template.Resources.CloudFormationExecutionRole.DependsOn = ['WorkloadBoundary'];
+  return template;
+}
+
+export function workloadBaselineParameters(toolingAccountId: string): Record<string, string> {
+  return {
+    Qualifier: CDK_QUALIFIER,
+    TrustedAccounts: toolingAccountId,
+    TrustedAccountsForLookup: toolingAccountId,
+    CloudFormationExecutionPolicies: 'arn:aws:iam::aws:policy/AdministratorAccess',
+    InputPermissionsBoundary: WORKLOAD_BOUNDARY_NAME,
+    // AWS managed aws/s3 key: no customer managed KMS key ($1/month per account).
+    FileAssetsBucketKmsKeyId: 'AWS_MANAGED_KEY',
+    BootstrapVariant: `Landing zone: CDK default resources with ${WORKLOAD_BOUNDARY_NAME}`,
+  };
+}
+
+export interface WorkloadBaselineStackProps extends StackProps {
+  readonly config: LandingZoneConfig;
+  readonly ouIds: ReadonlyMap<string, string>;
+  readonly accountIds: ReadonlyMap<string, string>;
+}
+
+/** Tooling baseline template parameter, e.g. DevAccountId. */
+const accountIdParameter = (env: string) => `${env[0].toUpperCase()}${env.slice(1)}AccountId`;
+
+const sub = (value: string) => ({ 'Fn::Sub': value });
+const regionalArn = (service: string, resource: string) =>
+  sub(`arn:\${AWS::Partition}:${service}:\${AWS::Region}:\${AWS::AccountId}:${resource}`);
+/** CloudFormation names product resources after the Service Catalog stack (SC-<account>-pp-<id>). */
+const productRoles = accountArn('role/SC-*');
+
+/**
+ * Least privilege for provisioning the platform's catalog products (Service Catalog uses it for CloudFormation).
+ * It is bounded like every workload role, and may only create product roles, which carry the boundary too.
+ */
+export const CATALOG_LAUNCH_STATEMENTS = [
+  {
+    Sid: 'ManageProductStacks',
+    Effect: 'Allow',
+    Action: [
+      'cloudformation:CreateStack',
+      'cloudformation:UpdateStack',
+      'cloudformation:DeleteStack',
+      'cloudformation:DescribeStacks',
+      'cloudformation:DescribeStackEvents',
+      'cloudformation:DescribeStackResource',
+      'cloudformation:DescribeStackResources',
+      'cloudformation:ListStackResources',
+      'cloudformation:SetStackPolicy',
+      'cloudformation:CreateChangeSet',
+      'cloudformation:DescribeChangeSet',
+      'cloudformation:ExecuteChangeSet',
+      'cloudformation:DeleteChangeSet',
+      'cloudformation:ListChangeSets',
+      'cloudformation:TagResource',
+      'cloudformation:UntagResource',
+    ],
+    Resource: [regionalArn('cloudformation', 'stack/SC-*'), regionalArn('cloudformation', 'changeSet/SC-*')],
+  },
+  {
+    Sid: 'ValidateTemplates',
+    Effect: 'Allow',
+    Action: ['cloudformation:GetTemplateSummary', 'cloudformation:ValidateTemplate'],
+    Resource: '*',
+  },
+  // Product templates live in Service Catalog's buckets, which only serve objects tagged for provisioning.
+  {
+    Sid: 'ReadProductTemplates',
+    Effect: 'Allow',
+    Action: 's3:GetObject',
+    Resource: '*',
+    Condition: { StringEquals: { 's3:ExistingObjectTag/servicecatalog:provisioning': 'true' } },
+  },
+  {
+    Sid: 'ReadPlatformParameters',
+    Effect: 'Allow',
+    Action: ['ssm:GetParameter', 'ssm:GetParameters'],
+    Resource: regionalArn('ssm', `parameter${PLATFORM_PARAMETER_PREFIX}/*`),
+  },
+  // No DeleteRepository: repositories outlive their provisioned product.
+  {
+    Sid: 'ManageRepositories',
+    Effect: 'Allow',
+    Action: [
+      'codecommit:CreateRepository',
+      'codecommit:GetRepository',
+      'codecommit:UpdateRepositoryDescription',
+      'codecommit:GetRepositoryTriggers',
+      'codecommit:PutRepositoryTriggers',
+      'codecommit:TagResource',
+      'codecommit:UntagResource',
+      'codecommit:ListTagsForResource',
+    ],
+    Resource: regionalArn('codecommit', '*'),
+  },
+  // List and describe calls CloudFormation's resource handlers make that have no resource-level permissions.
+  {
+    Sid: 'ReadForResourceHandlers',
+    Effect: 'Allow',
+    Action: ['codecommit:ListRepositories', 'logs:DescribeLogGroups', 'logs:DescribeResourcePolicies', 'logs:DescribeIndexPolicies'],
+    Resource: '*',
+  },
+  {
+    Sid: 'ManagePipelines',
+    Effect: 'Allow',
+    Action: [
+      'codepipeline:CreatePipeline',
+      'codepipeline:UpdatePipeline',
+      'codepipeline:DeletePipeline',
+      'codepipeline:GetPipeline',
+      'codepipeline:GetPipelineState',
+      'codepipeline:TagResource',
+      'codepipeline:UntagResource',
+      'codepipeline:ListTagsForResource',
+    ],
+    Resource: regionalArn('codepipeline', '*'),
+  },
+  {
+    Sid: 'ManageBuildProjects',
+    Effect: 'Allow',
+    Action: ['codebuild:CreateProject', 'codebuild:UpdateProject', 'codebuild:DeleteProject', 'codebuild:BatchGetProjects'],
+    Resource: regionalArn('codebuild', 'project/*'),
+  },
+  {
+    Sid: 'ManageLogGroups',
+    Effect: 'Allow',
+    Action: [
+      'logs:CreateLogGroup',
+      'logs:DeleteLogGroup',
+      'logs:PutRetentionPolicy',
+      'logs:DeleteRetentionPolicy',
+      'logs:TagResource',
+      'logs:UntagResource',
+      'logs:ListTagsForResource',
+      'logs:GetDataProtectionPolicy',
+      'logs:DeleteDataProtectionPolicy',
+    ],
+    Resource: regionalArn('logs', `log-group:${PLATFORM_PARAMETER_PREFIX}/pipelines/*`),
+  },
+  {
+    Sid: 'ManageEventRules',
+    Effect: 'Allow',
+    Action: [
+      'events:PutRule',
+      'events:DeleteRule',
+      'events:DescribeRule',
+      'events:EnableRule',
+      'events:DisableRule',
+      'events:PutTargets',
+      'events:RemoveTargets',
+      'events:ListTargetsByRule',
+      'events:ListTagsForResource',
+      'events:TagResource',
+      'events:UntagResource',
+    ],
+    Resource: regionalArn('events', 'rule/*'),
+  },
+  {
+    Sid: 'ManageProductRoles',
+    Effect: 'Allow',
+    Action: [
+      'iam:CreateRole',
+      'iam:DeleteRole',
+      'iam:GetRole',
+      'iam:UpdateRole',
+      'iam:UpdateRoleDescription',
+      'iam:UpdateAssumeRolePolicy',
+      'iam:PutRolePolicy',
+      'iam:DeleteRolePolicy',
+      'iam:GetRolePolicy',
+      'iam:ListRolePolicies',
+      'iam:ListAttachedRolePolicies',
+      'iam:ListInstanceProfilesForRole',
+      'iam:ListRoleTags',
+      'iam:TagRole',
+      'iam:UntagRole',
+      'iam:PutRolePermissionsBoundary',
+    ],
+    Resource: productRoles,
+  },
+  {
+    Sid: 'PassProductRoles',
+    Effect: 'Allow',
+    Action: 'iam:PassRole',
+    Resource: productRoles,
+    Condition: {
+      StringEquals: {
+        'iam:PassedToService': ['codebuild.amazonaws.com', 'codepipeline.amazonaws.com', 'events.amazonaws.com'],
+      },
+    },
+  },
+];
+
+/** Tooling accounts only: what catalog products need (launch role, team parameters, shared artifact bucket). */
+export function toolingBaselineTemplate(): Record<string, any> {
+  const parameters: Record<string, any> = {
+    TeamName: { Type: 'String', AllowedPattern: '^[a-z][a-z0-9-]*$' },
+  };
+  const resources: Record<string, any> = {
+    TeamParameter: {
+      Type: 'AWS::SSM::Parameter',
+      Properties: {
+        Name: platformParameterName('team'),
+        Type: 'String',
+        Value: { Ref: 'TeamName' },
+        Description: 'Landing zone: team that owns this tooling account',
+      },
+    },
+  };
+  for (const env of PIPELINE_ENVIRONMENTS) {
+    parameters[accountIdParameter(env)] = { Type: 'String', AllowedPattern: '^[0-9]{12}$' };
+    resources[`${accountIdParameter(env)}Parameter`] = {
+      Type: 'AWS::SSM::Parameter',
+      Properties: {
+        Name: platformParameterName(`accounts/${env}`),
+        Type: 'String',
+        Value: { Ref: accountIdParameter(env) },
+        Description: `Landing zone: the team's ${env} account; catalog pipelines deploy there`,
+      },
+    };
+  }
+
+  resources.CatalogLaunchRole = {
+    Type: 'AWS::IAM::Role',
+    Properties: {
+      RoleName: CATALOG_LAUNCH_ROLE_NAME,
+      Description: 'Landing zone: Service Catalog provisions the platform products with this role',
+      PermissionsBoundary: boundaryArn,
+      AssumeRolePolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [
+          {
+            Effect: 'Allow',
+            Principal: { Service: 'servicecatalog.amazonaws.com' },
+            Action: 'sts:AssumeRole',
+            Condition: {
+              StringEquals: { 'aws:SourceAccount': { Ref: 'AWS::AccountId' } },
+              ArnLike: { 'aws:SourceArn': regionalArn('servicecatalog', '*') },
+            },
+          },
+        ],
+      },
+      Policies: [
+        {
+          PolicyName: 'provision-catalog-products',
+          PolicyDocument: { Version: '2012-10-17', Statement: CATALOG_LAUNCH_STATEMENTS },
+        },
+      ],
+    },
+  };
+
+  resources.PipelineArtifactBucket = {
+    Type: 'AWS::S3::Bucket',
+    DeletionPolicy: 'Retain',
+    UpdateReplacePolicy: 'Retain',
+    Properties: {
+      BucketName: sub(PIPELINE_ARTIFACT_BUCKET_NAME),
+      BucketEncryption: { ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }] },
+      PublicAccessBlockConfiguration: {
+        BlockPublicAcls: true,
+        BlockPublicPolicy: true,
+        IgnorePublicAcls: true,
+        RestrictPublicBuckets: true,
+      },
+      OwnershipControls: { Rules: [{ ObjectOwnership: 'BucketOwnerEnforced' }] },
+      LifecycleConfiguration: {
+        Rules: [
+          {
+            Id: 'expire-artifacts',
+            Status: 'Enabled',
+            ExpirationInDays: 7,
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+          },
+        ],
+      },
+    },
+  };
+  resources.PipelineArtifactBucketPolicy = {
+    Type: 'AWS::S3::BucketPolicy',
+    Properties: {
+      Bucket: { Ref: 'PipelineArtifactBucket' },
+      PolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [
+          {
+            Sid: 'DenyInsecureTransport',
+            Effect: 'Deny',
+            Principal: '*',
+            Action: 's3:*',
+            Resource: [
+              { 'Fn::GetAtt': ['PipelineArtifactBucket', 'Arn'] },
+              { 'Fn::Sub': '${PipelineArtifactBucket.Arn}/*' },
+            ],
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+          },
+        ],
+      },
+    },
+  };
+
+  return {
+    AWSTemplateFormatVersion: '2010-09-09',
+    Description: `Landing zone tooling baseline: ${CATALOG_LAUNCH_ROLE_NAME}, ${PLATFORM_PARAMETER_PREFIX}/* parameters and the pipeline artifact bucket`,
+    Parameters: parameters,
+    Resources: resources,
+  };
+}
+
+/**
+ * One service-managed StackSet per team, targeting the team OU: every current and future team account gets
+ * the CDK bootstrap (trusting only the team's tooling account for deployments) and the workload boundary.
+ * A second StackSet per team adds what Service Catalog products need to the team's tooling OU.
+ */
+export class WorkloadBaselineStack extends Stack {
+  public readonly stackSets = new Map<string, CfnStackSet>();
+  public readonly toolingStackSets = new Map<string, CfnStackSet>();
+
+  constructor(scope: Construct, id: string, props: WorkloadBaselineStackProps) {
+    super(scope, id, props);
+    const { config, ouIds, accountIds } = props;
+    const templateBody = JSON.stringify(workloadBaselineTemplate());
+    const toolingTemplateBody = JSON.stringify(toolingBaselineTemplate());
+    const operationPreferences = {
+      concurrencyMode: 'SOFT_FAILURE_TOLERANCE',
+      maxConcurrentPercentage: 100,
+      failureToleranceCount: 0,
+    };
+
+    for (const team of config.teams) {
+      const ouId = ouIds.get(`Workloads/${team.name}`);
+      const toolingOuId = ouIds.get(`Workloads/${team.name}/tooling`);
+      const toolingAccountId = accountIds.get(`${team.name}-tooling`);
+      if (!ouId || !toolingOuId || !toolingAccountId) {
+        throw new Error(`Team ${team.name} needs a Workloads/${team.name} OU and a tooling account`);
+      }
+
+      const stackSet = new CfnStackSet(this, `WorkloadBaseline-${team.name}`, {
+        stackSetName: workloadBaselineStackSetName(team.name),
+        description: `Landing zone: CDK bootstrap and ${WORKLOAD_BOUNDARY_NAME} for team ${team.name}`,
+        permissionModel: 'SERVICE_MANAGED',
+        autoDeployment: { enabled: true, retainStacksOnAccountRemoval: false },
+        capabilities: ['CAPABILITY_NAMED_IAM'],
+        managedExecution: { Active: true },
+        operationPreferences,
+        parameters: Object.entries(workloadBaselineParameters(toolingAccountId)).map(
+          ([parameterKey, parameterValue]) => ({ parameterKey, parameterValue }),
+        ),
+        stackInstancesGroup: [
+          { deploymentTargets: { organizationalUnitIds: [ouId] }, regions: [config.homeRegion] },
+        ],
+        templateBody,
+      });
+      this.stackSets.set(team.name, stackSet);
+
+      const pipelineAccounts = PIPELINE_ENVIRONMENTS.map((env) => {
+        const accountId = accountIds.get(`${team.name}-${env}`);
+        if (!accountId) throw new Error(`Team ${team.name} needs a ${env} account for catalog pipelines`);
+        return { parameterKey: accountIdParameter(env), parameterValue: accountId };
+      });
+      const toolingStackSet = new CfnStackSet(this, `ToolingBaseline-${team.name}`, {
+        stackSetName: toolingBaselineStackSetName(team.name),
+        description: `Landing zone: Service Catalog launch role, parameters and artifact bucket for team ${team.name}`,
+        permissionModel: 'SERVICE_MANAGED',
+        autoDeployment: { enabled: true, retainStacksOnAccountRemoval: false },
+        capabilities: ['CAPABILITY_NAMED_IAM'],
+        managedExecution: { Active: true },
+        operationPreferences,
+        parameters: [{ parameterKey: 'TeamName', parameterValue: team.name }, ...pipelineAccounts],
+        stackInstancesGroup: [
+          { deploymentTargets: { organizationalUnitIds: [toolingOuId] }, regions: [config.homeRegion] },
+        ],
+        templateBody: toolingTemplateBody,
+      });
+      // The launch role references the boundary that the workload baseline creates.
+      toolingStackSet.addResourceDependency(stackSet);
+      this.toolingStackSets.set(team.name, toolingStackSet);
+    }
+  }
+}
