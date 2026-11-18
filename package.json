@@ -19,7 +19,10 @@
     "verify:phase6": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase6.test.ts",
     "verify:phase8": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase8.test.ts",
     "verify:phase8:pipeline": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/catalog-pipeline.test.ts",
-    "verify:phase9": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase9.test.ts"
+    "verify:phase9": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/integration/phase9.test.ts",
+    "verify:agentcore:probe": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/probe.test.ts",
+    "verify:agentcore:pilot": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/condition-keys.test.ts",
+    "verify:agentcore:guardrails": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/guardrails.test.ts"
   },
   "dependencies": {
     "aws-cdk-lib": "^2.276.0",
@@ -28,6 +31,8 @@
   },
   "devDependencies": {
     "@aws-sdk/client-accessanalyzer": "^3.1167.0",
+    "@aws-sdk/client-bedrock-agentcore": "^3.1171.0",
+    "@aws-sdk/client-bedrock-agentcore-control": "^3.1171.0",
     "@aws-sdk/client-budgets": "^3.1166.0",
     "@aws-sdk/client-cloudformation": "^3.1166.0",
     "@aws-sdk/client-cloudtrail": "^3.1167.0",
@@ -51,6 +56,8 @@
     "@aws-sdk/client-sso-admin": "^3.1166.0",
     "@aws-sdk/client-sts": "^3.1166.0",
     "@aws-sdk/credential-provider-sso": "^3.973.28",
+    "@smithy/hash-node": "^4.5.2",
+    "@smithy/signature-v4": "^5.7.5",
     "@types/node": "^24.0.0",
     "aws-cdk": "^2.1148.1",
     "tsx": "^4.23.15",

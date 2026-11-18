@@ -1,0 +1,382 @@
+# AgentCore enablement implementation plan
+
+- Date: 2026-11-16
+- Repository reviewed: `moeharrington/aws-org-setup`, commit `af2345d56aedf741bf86aaf4cf29462ab31784c7`
+- Status: proposed implementation plan for the coding agent. This change adds the plan only.
+
+## 1. Objective and scope
+
+Extend the existing landing zone with an AgentCore service offering that teams can actually deploy. Deliver organizational controls, a versioned CDK library, runnable reference applications, and Service Catalog onboarding. Use AWS implementations as starting points and prove the resulting patterns against this repository's controls.
+
+The initial offering has three patterns:
+
+1. **Governed MCP service**: publish existing capabilities to approved agent clients.
+2. **Interactive agent with user context**: serve authenticated users and enforce their access to tools and data.
+3. **Event-driven agent**: process events under an explicitly authorized application identity.
+
+Build patterns 1 and 2 together first so a real consumer exercises the published tools. Add pattern 3 using the same components. A workflow requiring human approval is the next candidate after the first release, with its own validation work.
+
+The coding agent should implement this in small, reviewable changes. Refresh the repository and applicable instructions before starting; the reviewed commit is a planning reference, not a request to reset newer work. Obtain the environment-specific inputs identified below before performing dependent deployments. Existing generic repository and pipeline products must continue to work.
+
+### Working definitions
+
+| Term | Meaning in this implementation |
+| --- | --- |
+| Baseline | A required security or operational outcome, with an owner, enforcement mechanism, and acceptance evidence. |
+| Baseline construct | A reusable implementation of applicable baseline controls. A construct default alone is not an organizational enforcement boundary. |
+| Pattern | A supported architectural solution for a defined class of use cases, implemented as a versioned CDK construct or composition of constructs. |
+| Reference application | Runnable application code that demonstrates the pattern, including any application-side security responsibilities. |
+| Catalog product | An onboarding mechanism that creates or seeds the repository, infrastructure delivery configuration, and pipeline for a selected pattern. |
+
+Library upgrades and pattern changes require developer effort. New components, data flows, data classifications, and control additions/removals trigger the existing manual security advisory process. Do not introduce a claim of automatic or permanent workload compliance.
+
+### Outside the initial implementation
+
+- A universal user-intent authorization language, arbitrary RAR interpretation, or task-scoped token issuance.
+- An LLM interpreting prompts at Gateway, or copying conversation history to Gateway for authorization.
+- Mandatory token exchange on every hop, a mandatory A2A mesh, or a new multi-agent orchestration framework.
+- Automatic approval of architecture changes or automatic rewriting of seeded repositories.
+- Enabling every optional AgentCore feature in every workload. Browser, Code Interpreter, Memory, external SaaS, and sensitive writes require declared use and appropriate permissions.
+- Unrelated landing-zone cleanup, new management/security accounts, or changes to the existing workforce SAML/SCIM integration.
+
+## 2. Repository facts that shape the work
+
+| Existing implementation | Consequence for AgentCore |
+| --- | --- |
+| [`config/landing-zone.ts`](../config/landing-zone.ts) defines team dev/stg/prd/tooling accounts and `us-east-1`. | Keep application Runtime, gateways, tools, and data in the respective workload environment. Tooling hosts source/build/release infrastructure. Do not place workload traffic in the management account. |
+| [`lib/landing-zone.ts`](../lib/landing-zone.ts) composes the stacks. | Add opt-in AgentCore configuration and explicit stack dependencies; do not enable AgentCore organization-wide as a side effect of a routine landing-zone update. |
+| [`lib/service-control-policies-stack.ts`](../lib/service-control-policies-stack.ts) protects platform roles, bootstrap resources, and parameters. | Extend these controls rather than replacing their exception model. Review new privileged principals explicitly; a team-controlled role must not inherit a platform exception. |
+| [`lib/workload-baseline-stack.ts`](../lib/workload-baseline-stack.ts) installs the `lz` bootstrap and `lz-workload-boundary`. The deployment execution policy is `AdministratorAccess` capped by that boundary. | Arbitrary team CDK is powerful. A library convention, package version, role name, or resource tag does not by itself prevent a team from changing security configuration. |
+| [`lib/service-catalog-stack.ts`](../lib/service-catalog-stack.ts) publishes locked `v1` repository and pipeline products to tooling OUs. | Add products/versions and update catalog permissions and tests. Do not edit a released product snapshot to hide an incompatible change. |
+| [`lib/catalog/repository-product.ts`](../lib/catalog/repository-product.ts) creates an empty retained repository. | Pattern onboarding needs a pinned seed bundle, a usable initial branch, and safe create/update/delete behavior. |
+| [`lib/catalog/pipeline-product.ts`](../lib/catalog/pipeline-product.ts) runs Node.js 24 on small ARM CodeBuild, with no Docker, and runs `npm ci` then `cdk deploy --all` separately in each environment. | Add an AgentCore delivery profile. Prefer validating Runtime ZIP deployment first; container builds are an additional profile, not an implicit capability of the current pipeline. |
+| Optional check stages run team-selected buildspecs with source/log permissions and no workload-account access. | Keep them available, but do not describe them as mandatory platform checks or authenticated private-endpoint tests. Add a distinct, protected validation path. |
+| Existing deployment stages promote the same source commit. | This does not establish that separately rebuilt application artifacts are identical. Record and promote immutable application artifacts. |
+| The tooling pipeline artifact bucket expires objects after seven days; the reviewed app has no workload VPC stack. | Give released seed/library/application artifacts an explicit retention location and provide or import real approved network resources. Do not hide either prerequisite behind placeholder bucket/subnet IDs. |
+| [`lib/security-baseline-stack.ts`](../lib/security-baseline-stack.ts) records CloudTrail management events. | Configure AgentCore invocation/policy telemetry explicitly; the existing trail is not a complete tool-call audit. Existing short PoC retention needs a separate production decision. |
+| [`docs/asgardeo-setup.md`](asgardeo-setup.md) covers Asgardeo workforce federation into Identity Center. | AgentCore OAuth/OIDC application registration is a separate integration. Existing SAML sign-in does not establish agent OBO or RAR support. |
+| [`test/unit/service-catalog.test.ts`](../test/unit/service-catalog.test.ts) assumes exactly two products; existing E2E tests exercise real accounts. | Extend assertions deliberately and add isolated AgentCore fixtures. Live tests must be separately invoked and scoped. |
+
+No dependencies were installed and no AWS resources were changed while preparing this plan. Confirm the locked CDK/API versions during implementation; current online documentation can describe properties absent from the lockfile.
+
+## 3. Delivery and ownership model
+
+Keep the baseline and pattern teams separate if that matches organizational ownership, but give each change one work item, a delivery owner, and shared acceptance criteria:
+
+- The baseline owner defines required outcomes and the organizational enforcement.
+- The pattern owner supplies a runnable implementation and demonstrates compatibility.
+- Security advisory reviews architecture changes and exceptions using the existing triggers.
+- Workload/data owners define business entitlements, approved data, and allowed effects.
+
+An affected baseline is ready for broad enforcement only after a representative supported pattern works with it, a migration path exists, and enforcement timing is agreed. Urgent security changes use the established incident/exception process. A new library version does not automatically upgrade deployed applications.
+
+For each release record the baseline version, construct package version, starter revision, product version, compatibility constraints, tests/evidence, and adoption instructions. A normal pipeline stage approval is not evidence that security advisory reviewed an architecture change.
+
+## 4. Baseline controls and where they are enforced
+
+Maintain these control IDs in code/test metadata so the requirements, constructs, patterns, and evidence stay connected.
+
+| ID | Required outcome | Enforcement and implementation work |
+| --- | --- | --- |
+| AC-01 | Only approved callers enter gateways. | Configure explicit IAM or JWT authentication. JWT profiles specify the approved issuer, audience, clients/scopes as appropriate. Use documented Gateway create/update condition keys to constrain auth configuration. Apply issuer conditions only to JWT profiles, not to IAM gateways. |
+| AC-02 | Authorization remains active in production. | Associate an approved policy engine in `ENFORCE`; reject missing or unapproved engines and mode changes. Use explicit baseline `forbid` rules where appropriate. Protect the policies themselves: an engine ARN in an allowlist is insufficient if a team can replace its policies. `LOG_ONLY` is limited to controlled validation. |
+| AC-03 | Protected invocations use the governed path. | Restrict Runtime invocation to its approved Gateway: IAM resource-policy denial of other callers or the documented JWT workload restriction, depending on the profile. Restrict tool backend invocation and protect the relevant role trusts/resource policies. Test direct Runtime and backend paths. |
+| AC-04 | Workload authority is limited and attributable. | Separate Runtime, Gateway, tool, build, and test roles. Scope `PassRole`, credential-provider access, data permissions, and model access. Keep workload roles bounded. Grant external token retrieval only to the designated workloads and providers. |
+| AC-05 | Protected configuration cannot be weakened through ordinary team deployment. | Protect platform-owned policy resources, interceptors, authorizers, resource policies, release jobs, roles, configuration, and their backing artifacts. Use action-level IAM/SCP controls and a constrained release path for properties without suitable IAM condition keys. |
+| AC-06 | Network paths follow the selected profile. | Provide approved subnets, security groups, endpoints, and controlled external egress. Apply supported VPC condition keys to the operations that support them. VPC-attached Runtime is not evidence of private ingress. Internal-tool and approved-SaaS profiles have different outbound connectivity needs. |
+| AC-07 | Tool requests have explicit contracts and trusted authorization context. | Register schemas; authorize actual tool calls; derive user/tenant context from authenticated identity in trusted code. Overwrite client-supplied security fields. Discovery filtering improves the client experience but does not replace invocation authorization. |
+| AC-08 | Content controls apply to the paths the pattern advertises. | Attach the approved Bedrock Guardrail to declared content-bearing fields and paths. Implement response redaction only where the protocol/streaming contract supports it. Test the configured paths, failures, and bypass attempts. |
+| AC-09 | Security-relevant activity is observable. | Enable supported Runtime/Gateway traces, policy decisions, metrics, and configuration auditing. Redact tokens, secrets, and sensitive payloads. Set log access, retention, encryption profile, alerts, and ownership explicitly. |
+| AC-10 | Usage, data, and lifecycle are bounded. | Set supported limits/timeouts, cost alerts, retention/deletion policies, failure handling, and revocation procedures. Optional Memory requires application-managed user/session ownership and scoped access. Cost alerts are not a hard execution or spending limit. |
+| AC-11 | Delivered artifacts and declarations are identifiable. | Pin application dependencies, library and starter versions, schemas, security configuration, and artifact hashes. Record advisory references for changes requiring review. Protect evidence and release manifests from workload-code modification. |
+
+AWS documents relevant Gateway condition keys including `GatewayAuthorizerType`, `DiscoveryUrl`, `PolicyEngineArn`, `PolicyEngineMode`, target/credential type, and selected network fields [S1]. Runtime/tool VPC controls have a separate operation-specific support matrix [S2]. Implement each requirement with the correct missing-key behavior; independently deny missing required values and unsupported values where necessary. Test separate failure cases rather than relying on one statement whose conditions inadvertently require every failure at once.
+
+### Enforcement boundary in this repository
+
+Use two complementary paths:
+
+1. **Organizational guardrails** apply regardless of which CDK library a team uses. Apply them to direct API, console, CDK/CloudFormation, and pipeline paths in the relevant accounts.
+2. **Supported pattern delivery** assembles the compliant deployment and provides security-reviewed configuration and application examples.
+
+Preserve team freedom to build within the landing-zone boundary. Do not claim arbitrary application code remains compliant just because it imports a package. Conversely, any outcome advertised as mandatory must have an enforcement boundary beyond an editable team construct.
+
+For security fields not enforceable with IAM condition keys, implement a platform-owned release job that accepts a validated workload declaration and immutable artifact reference. It composes those with protected security configuration. Do not give arbitrary team code an exempt role that can execute unrestricted CDK, change its own buildspec, choose an arbitrary execution role, or update the validation code.
+
+The existing general CDK execution role must not become the exception to new AgentCore protections. Provision any narrowly privileged AgentCore security/release roles through platform-owned StackSets, with explicit trust and boundary decisions. Protect role creation as well as modification. Protect the underlying Lambda code/aliases, policy documents, source objects, and configuration—not just the Gateway ARN. Bootstrap/service-linked-role requirements and recovery paths must be included in testing.
+
+Assign one lifecycle owner to each resource. The trusted pattern assembly/release path owns protected Runtime/Gateway configuration and its CloudFormation stacks; the ordinary application CDK path owns permitted business resources and supplies artifact references and declarations. The trusted job runs platform-owned construct/template code, treats workload schemas/manifests as validated data, and imports only approved resource references. It must not execute a team's CDK app with the security role. Protect updates to the owning CloudFormation stacks as well as direct service APIs. Do not have an imperative application release job and CloudFormation independently mutate the same Runtime artifact/configuration and drift against each other. Define this split in the construct API and starter pipeline before advertising mandatory configuration protection.
+
+## 5. Deployment topology and CDK library
+
+### Account placement
+
+- Management retains the current organization, portfolio, and baseline administration responsibilities.
+- Each team's tooling account hosts source, pipelines, versioned seed artifacts, and release metadata.
+- Each dev/stg/prd account hosts its own Runtime, Gateway endpoints, policy engines, tool backends, and sample data.
+- Start with a single-account, single-Region workload chain in each environment. Do not depend on temporal session propagation across accounts or Regions [S11]. Sharing tools across teams/accounts is a later reviewed capability.
+- Use separate agent-ingress HTTP Gateway and MCP aggregation Gateway resources where required by the target-mode restrictions. Do not assume an MCP-mode gateway accepts Runtime HTTP targets [S3].
+
+### Proposed library structure
+
+Create `packages/agentcore-constructs/` as a separately versioned TypeScript package. Keep organization-wide administrative stacks in the root landing-zone app. Proposed class names are our API, not existing AWS pattern classes.
+
+| Component | Purpose |
+| --- | --- |
+| `AgentCoreGatewayBaseline` | Approved authentication profile, policy association, selected interceptors, and explicit outputs for wiring. |
+| `AgentCoreRuntimeBaseline` | Runtime artifact, role, network profile, lifecycle settings, telemetry, and Gateway-only invocation configuration. |
+| `AgentCoreToolBinding` | Typed Lambda/API/MCP target integration with declared inbound/business context and outbound credential mode. Implement only the adapters tested in the first release. |
+| `AgentCoreIdentityBinding` | References approved OIDC configuration and credential-provider identifiers. Keeps secrets out of source and synthesis. |
+| `AgentCoreNetworkBaseline` | Creates or imports the approved environment network and the required endpoint/egress bindings. Reuse account-level resources where appropriate and make recurring endpoint/NAT costs visible. |
+| `AgentCoreTelemetry` | Required log/trace delivery, redaction settings, alarms, and evidence identifiers. |
+| `GovernedMcpService` | Pattern 1 composition. |
+| `UserContextAgent` | Pattern 2 composition and its governed MCP dependency. |
+| `EventDrivenAgent` | Pattern 3 composition and its event-processing resources. |
+
+Use supported CloudFormation/CDK resources first. Wrap L1 constructs where appropriate; verify support in the pinned dependencies before selecting an escape hatch or custom resource. Custom resources require a specific API support gap, scoped IAM, idempotent update/delete behavior, and rollback tests.
+
+Public configuration should include workload identity/name, owner, environment, pattern version, approved auth/network profiles, model identifiers, artifact reference, and declared tool bindings. Keep low-level security overrides out of the ordinary starter API. Library typing is developer assistance; external controls establish mandatory enforcement.
+
+For the PoC, a pinned `npm pack` artifact in the starter's `vendor/` directory is an acceptable package distribution path. Include its integrity in the lockfile. This avoids making an unpublished private registry a hidden prerequisite. Later adopt the organization's private package registry without publishing private infrastructure code publicly.
+
+Support both direct library consumption for ordinary permitted infrastructure and the trusted assembly entry point for protected resources. A starter can synthesize the complete reference for local verification, but production provisioning of protected components must use the supported ownership path above. Document the binding between application outputs, the validated declaration, and the protected assembly so that this is a usable deployment flow rather than two disconnected templates.
+
+## 6. Initial patterns
+
+### P1 Governed MCP service
+
+**Use when:** a team needs to publish approved tools to agent or IDE clients. The first catalog version publishes a Lambda-backed, read-only synthetic inventory tool with application-authorized backend access. It does not claim per-user data authorization at the backend.
+
+**Flow:** authenticated client → MCP Gateway → policy/interceptor processing → Lambda tool → synthetic inventory data.
+
+**Deliver:** `GovernedMcpService`, the Lambda tool and schema, policy examples, an authenticated MCP client, invocation/discovery tests, and the seedable CDK app. Reference AWS's shared-tools example [S6].
+
+**Security behavior:** an approved caller can invoke the permitted tool; an unauthorized caller/tool is rejected; malformed inputs fail; direct Lambda invocation by ordinary callers is denied. If discovery filtering is provided, test invocation separately. Publish only tools in this first profile. Adding MCP prompts/resources/sampling/elicitation requires explicit method-level review and tests; do not assume tool-call Cedar policy covers all MCP operations.
+
+**Extension:** OpenAPI and remote MCP target adapters follow after their authorization and no-bypass behavior are proven. The catalog must list exactly which adapters that version supports.
+
+### P2 Interactive agent with user context
+
+**Use when:** authenticated users interact with an agent and data/tool access depends on their identity. The first reference workload reads synthetic records owned by two different users. No business writes or RAR are required.
+
+**Flow:** browser → authenticated backend → agent-ingress Gateway → Runtime → governed MCP Gateway → user-aware tool/data authorization.
+
+**Deliver:** `UserContextAgent`, a small Python agent, a minimal browser/backend example, the P1 tool integration extended with user-owned records, and two-user tests. Use a Lambda/API Gateway backend with a minimal static UI for the first deployable frontend profile; validate OIDC callback/session behavior rather than requiring a containerized frontend. Protect backend-to-Gateway networking and keep credentials server-side. Reference AWS's lakehouse implementation [S7].
+
+**Identity contract:** preserve authenticated user identity independently of prompt content. The caller supplies no authoritative user or tenant ID in tool arguments. Trusted Gateway context injection can support the first Lambda-backed example when the backend is accessible only through that trusted path. The tool must enforce ownership using that context. An IAM service credential on the last hop authenticates the service; it does not automatically propagate the user's authorization.
+
+Register an Asgardeo OAuth application separately from workforce federation. Validate issuer, audiences, clients/scopes, token expiry, and key rotation. For the two-gateway flow, explicitly prove the accepted audience and forwarding/exchange contract at each boundary; do not solve an audience mismatch by turning off validation or accepting every audience.
+
+The known PoC organization is `thebottomline`; its previously inspected discovery URL is `https://api.asgardeo.io/t/thebottomline/oauth2/token/.well-known/openid-configuration`. Recheck that public metadata during Phase 0. Keep this tenant-specific value in the PoC configuration, not in reusable construct defaults. Application/client registration, callback URLs, test users, and any required secret references are additional deployment inputs; never commit their credentials.
+
+Native user-delegated downstream OAuth/OBO is an additional tested binding, not a prerequisite for the local trusted-context example. AWS's OBO example uses another IdP [S8]. Prove Asgardeo interoperability before advertising it in a catalog profile. JWT validation/reuse does not require minting a fresh token per tool invocation. Never describe credential reuse as resetting an execution allowance.
+
+**Security behavior:** user A can read A's records; A cannot read B's records despite changed prompts, arguments, or client-provided context. Reject expired/wrong-audience tokens and unauthorized tools. Reject direct Runtime/backend access. Bind application sessions to their authenticated user in backend code. Optional Memory uses the same ownership model and has explicit retention.
+
+Use one pinned request protocol in the starter. A simple HTTP invocation contract is sufficient for the initial single-agent reference. Treat A2A and multi-agent delegation as explicit later extensions with their own tests.
+
+### P3 Event-driven agent
+
+**Use when:** an approved event starts work under an application identity. This is suitable for a bounded IT incident workflow; it does not impersonate an end user merely because an event payload contains a user ID.
+
+**Flow:** SNS event → trigger Lambda → IAM-authenticated agent-ingress Gateway → Runtime → IAM-authenticated MCP Gateway → scoped tools → result store.
+
+**Deliver:** `EventDrivenAgent`, a synthetic ticket workflow, validated event schema, idempotency/deduplication, bounded retries, a DLQ, result status, and observable correlation IDs. Reuse P1 tools and baseline components. AWS's incident-response application supplies the starting implementation [S9]; its direct Runtime trigger must be adapted and tested if the offering requires Gateway-mediated ingress.
+
+**Security behavior:** only the approved event source/invoker can initiate work; duplicate events do not duplicate effects; malformed events fail safely; the agent cannot invoke tools or access resources outside its role/policy; failures reach the supported recovery path. Test event-supplied identity fields as untrusted business inputs.
+
+### P4 Next candidate: workflow requiring human approval
+
+Implement only after an adopting workload establishes the requirement. The complete pattern includes authenticated approval code and trusted approval storage, the executor, policy, expiry/cancellation, and tests. An agent's own successful `approve` tool call is not proof of a human decision.
+
+Dogwood examples demonstrate correlation with prior approved resources and sequencing [S10]. Native session identity propagation is relevant, but session IDs are not task authorization. Temporal controls have account/Region and history-visibility constraints [S11]. Validate concurrent calls, retries, and downstream idempotency before promising single-use or exactly-once effects. Keep custom RAR issuance/attenuation as a separate feasibility effort; no such guarantee is inherited from P1–P3.
+
+## 7. Repository changes and packaging
+
+Proposed locations; keep the root app's current purpose and update TypeScript/package build boundaries deliberately.
+
+| Location | Planned change |
+| --- | --- |
+| `config/landing-zone.ts` plus new `config/agentcore.ts` | Opt-in teams/environments, baseline rollout state/version, approved auth/network profiles, resource references, and operational defaults. No plaintext secrets or hard-coded new account IDs. |
+| `lib/agentcore-baseline-stack.ts` | Account-level AgentCore setup, protected release/security roles, required parameters, and baseline deployment wiring using the existing StackSet approach. |
+| `lib/service-control-policies-stack.ts` | Add scoped AgentCore guardrails and protections. Check document size/attachment quotas and preserve current unrelated policies. |
+| `lib/workload-baseline-stack.ts` | Extend protected roles/boundaries and narrowly scoped catalog/release permissions. Avoid giving the existing launch role general administration. |
+| `lib/landing-zone.ts` | Wire opt-in AgentCore stacks and sequencing. Account prerequisites precede enabled products; ready patterns precede broad enforcement. |
+| `packages/agentcore-constructs/` | Versioned library, baseline constructs, pattern constructs, package tests, build, and release metadata. |
+| `starters/agentcore/{governed-mcp,user-context-agent,event-driven-agent}/` | Complete CDK app, Python code where needed, pinned dependencies, configuration, local instructions, checks, and safe synthetic data. |
+| `lib/catalog/agentcore-starter-product.ts` | Constrained starter product selecting a released pattern/seed version, creating a seeded retained repository, and wiring its supported delivery product. |
+| `lib/catalog/agentcore-pipeline-product.ts` | AgentCore-specific packaging/validation/release profile. Reuse helpers without changing released `lz-pipeline` v1 behavior. |
+| `lib/service-catalog-stack.ts` and `product-stack-snapshots/` | Register new locked product versions, descriptions, associations, and launch constraints. Extend catalog tests while retaining assertions for existing products. |
+| `lib/security-baseline-stack.ts` or new member-account telemetry stack | AgentCore change alerts and workload telemetry forwarding. Add explicit member-account routing where needed; management-account EventBridge rules do not automatically receive every member event. |
+| `test/unit/agentcore-*.test.ts` | Policy/configuration, construct, catalog, and pipeline assertions consistent with `node:test` and CDK assertions. |
+| `test/integration/agentcore-*.test.ts`, `test/e2e/agentcore-*.test.ts` | Opt-in live control and user/application flow tests with dedicated fixtures and cleanup. |
+| `docs/agentcore/` and `README.md` | Adoption, identity setup, supported profiles, advisory boundaries, release/upgrade instructions, and operational procedures. |
+
+### Catalog onboarding
+
+Each catalog entry must state: use this when; do not use this when; supported authority/target/network profile; required external setup; what it provisions; team responsibilities; owner; version; upgrade path; and cost/deletion behavior.
+
+Select starters from a finite, platform-owned pattern/version mapping. Do not accept an arbitrary seed URL, security-role ARN, shell command, policy override, or validation buildspec as privileged product input.
+
+Create a released seed ZIP containing the CDK app, application, lockfiles, library artifact/reference, tests, and coding-agent orientation. Include no tokens, real customer data, personal infrastructure configuration, or local build output. Use a separate starter release manifest containing the source revision and hashes.
+
+Retain released seed bundles, library artifacts, and deployable application versions for the agreed support/rollback period in an appropriate versioned release store. Do not rely on the current seven-day pipeline artifact lifecycle for long-lived catalog provisioning or rollback.
+
+Prefer the native CodeCommit repository `Code` initialization from a pinned S3 ZIP [S13]. Prove asset access from the member tooling account; replicate into a tooling-local approved location if necessary. Seeding must happen only at initial creation. Catalog updates must not overwrite team commits, reset a branch, or pretend to upgrade a cloned application. Retain the repository on product termination, consistent with the current offering.
+
+Ensure the initial branch exists before the first usable pipeline execution. Report provisioning success only after the repository, outputs, and delivery wiring are usable. Document replacement/rollback behavior and idempotent cleanup. New product versions preserve locked snapshots and must be explicitly adopted.
+
+## 8. Build, validation, and release pipeline
+
+### Initial artifact profile
+
+Prefer **direct ZIP deployment for the first Python agents**. AWS documents Runtime code deployment and CloudFormation artifact support [S12]. Package dependencies for the selected Runtime OS/architecture and supported Python version; test native wheels where present. The existing Node.js build environment does not supply a Python packaging workflow just because Runtime supports Python.
+
+Add a fixed, versioned packaging job/buildspec and pin its tools. Package once from the source commit and lockfiles, record a cryptographic hash, and promote those same bytes to each environment's approved artifact storage. If the pinned CDK lacks required support, make the dependency update a discrete change with bootstrap snapshot compatibility checks. Do not run the AgentCore CLI as an unmanaged second deployment engine alongside the root CDK app.
+
+A container profile can follow for workloads needing it. It needs an explicitly supported builder, ARM64 compatibility, controlled build privileges, scanning and patch ownership, immutable image references, and environment-local access. The current Docker-free pipeline must not silently become privileged for every workload.
+
+### Delivery stages
+
+1. Source and pinned dependency resolution.
+2. Unprivileged application checks and deterministic packaging.
+3. Platform-owned configuration/contract validation and artifact/evidence recording.
+4. Dev infrastructure and application release through the scoped paths.
+5. Protected acceptance tests, including private authenticated paths and no-bypass tests.
+6. Existing stg approval model, then stg release and required validation.
+7. Existing prd approval model, then prd release and a bounded smoke check.
+
+Per-environment synthesis may be necessary for account-specific templates; bind each validated template/assembly to the source, baseline, declaration, and immutable application artifact. A production approval must identify what is actually being deployed. Later support rollback to a known compatible artifact/configuration pair.
+
+Keep the existing optional team check stages unchanged for generic workloads. AgentCore mandatory validation must be configured outside editable team source and must not be removable through a product update available to ordinary deployers. Separate code execution on untrusted source from privileged release/test orchestration. Test roles get only the target outputs, secret references, invoke permissions, and network access needed for their fixture; they must not inherit deployment or platform administration.
+
+## 9. Implementation sequence and acceptance
+
+### Phase 0 Confirm the supported implementation path
+
+- [ ] Confirm `main`, applicable instructions, and the actual dependency lockfile; record differences from the reviewed commit.
+- [ ] Confirm Region availability, relevant quotas, supported Runtime/Guardrail/model versions, and required CloudFormation/CDK properties. Record any API-only gaps with a bounded resolution.
+- [ ] Prove a ZIP-based Python Runtime and Gateway Runtime target using pinned CDK resources. Validate buffered versus streaming requirements; do not promise HTTP response interception for untested streaming paths.
+- [ ] Prove Asgardeo OIDC sign-in and the two-gateway audience contract with two synthetic users. Keep secret bootstrap manual where the provider requires it and document exact inputs.
+- [ ] Validate the IAM invocation chain for P3 and no-bypass restrictions for the selected Runtime auth profiles.
+- [ ] Map each baseline requirement to a native key, protected resource/release control, or advisory/application responsibility. Live-test new SCP keys with a pilot role before relying on them.
+- [ ] Choose the initial internal network/egress configuration, frontend callback hosting, log retention/encryption, model allowlist, package distribution, and publishing identity. Use the repository's current accounts; do not create new ones as a hidden prerequisite.
+
+**Exit:** a small technical evidence record and runnable probes settle these choices. Unsupported features stay out of advertised profiles. Asgardeo OBO, token-cache behavior, and RAR preservation are not silently marked supported by a successful JWT sign-in.
+
+### Phase 1 Shared controls and one working producer/consumer
+
+- [ ] Add opt-in configuration, the shared construct package, and protected account prerequisites.
+- [ ] Add AC-01–AC-11 enforcement/configuration appropriate to P1 and P2; implement only the adapters exercised by the reference applications.
+- [ ] Build P1's Lambda tool and P2's two-user read example together, including application ownership checks.
+- [ ] Exercise proposed SCPs/boundaries against an enabled pilot environment, ordinary team roles, and the controlled deployment path.
+
+**Exit:** allowed traffic works; unauthorized calls, changed user context, direct invocations, and unauthorized control changes fail. Teams can still deploy unrelated compliant applications using existing products.
+
+### Phase 2 Library release, seeding, and delivery product
+
+- [ ] Package and version the library/starters, add the AgentCore catalog products, and snapshot released templates.
+- [ ] In the same version bump, move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs): the `BuildLogs` log group, deploy projects, trigger rule, and repository become L2s; the raw pipeline `CfnResource` becomes a typed `CfnPipeline` (its conditional stages rule out the L2). Keep logical IDs and retained resources stable, and update team-a's provisioned products.
+- [ ] Add the ZIP packaging/release profile, protected validation, and appropriately scoped authenticated integration tests.
+- [ ] Provision the P1/P2 products as a normal Deployer and follow the generated instructions from a fresh repository.
+- [ ] Demonstrate deployment, failed-check blocking, stage approvals, promotion integrity, upgrade instructions, and termination/retention behavior.
+
+**Exit:** no local paths to this checkout, uncommitted dependencies, platform-admin credentials, manual post-deployment resource creation, or hidden console configuration are needed beyond declared IdP/external setup. Required advisory decisions remain manual and explicit.
+
+### Phase 3 Event-driven pattern
+
+- [ ] Add P3 using the published library and delivery profile, with SNS input and the bounded ticket example.
+- [ ] Implement input validation, idempotency, status, DLQ, and replay procedures.
+- [ ] Demonstrate application authority, disallowed-tool denial, failure recovery, and duplicate-event behavior.
+
+**Exit:** a fresh P3 catalog product completes its event-to-result example within the supported permission/network profile.
+
+### Phase 4 Operational release and wider adoption
+
+- [ ] Publish compatibility/migration information and reconcile existing pilot resources before enforcing new organization-wide denies.
+- [ ] Exercise disable/revoke, rollback, incident diagnosis, secret rotation, dependency updates, and data deletion/retention.
+- [ ] Confirm production log/evidence retention and budget approvals; existing tiny PoC budgets are not production sizing.
+- [ ] Run a bounded first adoption with baseline and pattern owners sharing the same acceptance evidence.
+
+**Exit:** owners accept support and migration responsibilities and the supported scope is accurately represented in the catalog.
+
+### Later work driven by concrete requirements
+
+P4 approvals; Asgardeo OBO/3LO bindings; OpenAPI/remote MCP adapters; cross-account tools; A2A/multi-agent delegation; optional Memory/Browser/Code Interpreter; container packaging; organization-wide Registry discovery; native caller-IAM propagation; inference routing. Each is a versioned extension with its own advisory review and evidence. RAR is a separate specialized authorization investigation.
+
+## 10. Tests and evidence required
+
+Do not substitute snapshots for runtime authorization evidence. Use synthesis tests for intended resources/policies and scoped live tests for effective enforcement. Test failures should demonstrate that the protected backend effect did not happen, not merely that a log line or UI message appeared.
+
+| Area | Minimum meaningful acceptance cases |
+| --- | --- |
+| Regression | Existing repository/pipeline v1 behavior and snapshots remain valid; non-enabled accounts/workloads are unaffected. |
+| SCP/configuration | Invalid/missing auth, issuer, engine or production mode is rejected on create and update. Validate the IAM gateway profile without incorrectly requiring JWT fields. Test unsupported target/auth combinations and network settings. |
+| IAM/protected resources | A team principal and arbitrary team CDK cannot replace protected policies, detach controls, modify interceptors, alter role trusts/boundaries, or assume/pass the security release role. The approved deployment and recovery paths still work. |
+| Gateway routing | Allowed calls succeed; direct Runtime/tool invocation and unauthorized calls fail. Verify every advertised auth/protocol profile. |
+| User authorization | A and B get their own records. Forged security context, another record owner, wrong audience, expired token, and unauthorized tool requests fail. Session ownership is checked independently of a caller-supplied session ID. |
+| MCP methods | Registered tools work; unsupported methods fail as declared. Discovery filtering cannot grant access. Additional capabilities require independent authorization tests. |
+| Content and telemetry | Guardrail/redaction behavior is observed on the configured fields and response mode. Tokens/secrets do not appear in captured logs. Decisions and correlation IDs are available to the intended operators. |
+| Artifact release | Hashes match across promoted application artifacts; failed mandatory checks prevent release; ordinary team changes cannot disable/replace mandatory validation. |
+| Event processing | Malformed/unauthorized input, duplicate delivery, tool failures, timeouts, retry exhaustion, and DLQ replay have defined outcomes without duplicate effects. |
+| Catalog lifecycle | A fresh provision has usable code and pipeline; updates preserve user commits; terminate retains the repository and applies documented resource-retention rules. |
+
+Use the existing `node:test`/CDK test style. Add focused unit commands where useful. Once implementation exists, run `npm run typecheck`, `npm test`, and the relevant synth checks; use synthetic account configuration for offline synthesis. Package/starter checks must run in their own build boundaries as well as from the root.
+
+Live tests belong behind explicit commands such as `verify:agentcore:pilot` and `verify:agentcore:catalog`; these names are proposed, not existing scripts. Existing `verify:*` commands can create/delete resources and some promote fixtures to stg/prd. Do not use `verify:all` as an unexamined smoke test. Scope live changes and cleanup to the selected fixture accounts/resources and make their effects clear before execution.
+
+## 11. Production readiness and operating responsibilities
+
+Every supported pattern release needs a primary owner and an accountable workload owner, a version/compatibility record, a deployment and teardown path, expected costs, configuration/advisory boundaries, and evidence for its advertised controls.
+
+The workload owner remains responsible for business entitlements, data classification, backend authorization, application code, user/session binding, and adoption of required upgrades. The platform owns organizational enforcement, protected security resources, supported constructs, delivery products, and published baseline migrations. Security advisory assesses changes to the architectural assumptions; a baseline patch does not waive review for new data flows or control changes.
+
+Define operational access and runbooks for configuration tampering, anomalous denies/usage, credential compromise, runaway execution, incident correlation, deletion, rollback, and dependency updates. Logs and Registry records are evidence/inventory tools, not substitutes for invocation authorization. Evaluations can detect behavior regressions but do not establish an authorization boundary.
+
+## 12. Source implementations and platform references
+
+These sources establish implementation starting points and documented capabilities. Our constructs must adapt them to this landing zone and earn their own acceptance evidence; the samples are not a certification of the proposed products. Pin the selected source revision when code is adopted.
+
+| Ref | Source | Relevant use |
+| --- | --- | --- |
+| S1 | [Gateway IAM condition keys](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-gateway-condition-keys.html) | Organizational control-plane restrictions and supported keys. |
+| S2 | [AgentCore VPC condition keys](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-vpc-condition.html) | Runtime/tool/target operation-specific network controls. |
+| S3 | [Runtime Gateway targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-http-runtime.html) | Agent ingress, target mode constraints, auth, and streaming considerations. |
+| S4 | [Runtime security guidance](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-security-best-practices.html) | Session ownership, role scope, and Gateway-only ingress. |
+| S5 | [Policy and Lambda interceptor example](https://aws.amazon.com/blogs/machine-learning/secure-ai-agents-with-policy-and-lambda-interceptors-in-amazon-bedrock-agentcore-gateway/) | Trusted enrichment, deterministic policy, and downstream data enforcement. |
+| S6 | [AWS customer-support shared-tools example](https://aws.amazon.com/blogs/machine-learning/move-your-ai-agents-from-proof-of-concept-to-production-with-amazon-bedrock-agentcore/) | P1 tool publication and P1/P2 integration. |
+| S7 | [AWS lakehouse application](https://github.com/awslabs/agentcore-samples/tree/main/02-use-cases/01-conversational-agents/lakehouse-agent) | User-aware agent/tool/data example. |
+| S8 | [AWS OBO implementation](https://aws.amazon.com/blogs/machine-learning/implement-on-behalf-of-token-exchange-for-multi-tenant-agents-with-amazon-bedrock-agentcore-gateway/) | Optional delegated OAuth binding; not proof of Asgardeo parity. |
+| S9 | [AWS incident-response agent](https://github.com/awslabs/agentcore-samples/tree/main/02-use-cases/02-workflow-automation-agents/it-incident-response-agent) | Event processing, Gateway tools, failure handling, and evaluation. |
+| S10 | [Temporal policy examples](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/example-policies-temporal.html) | Approval correlation, sequencing, and session-scoped constraints. |
+| S11 | [Temporal policies](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html) and [session propagation](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-session-based-temporal.html) | Limits relevant to the later approval pattern. |
+| S12 | [Runtime code deployment](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-code-deploy.html), [Python packaging](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-code-deploy-python.html), and [CloudFormation artifacts](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-bedrockagentcore-runtime-agentruntimeartifact.html) | ZIP-first packaging and IaC feasibility. |
+| S13 | [CodeCommit repository initialization](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-codecommit-repository-code.html) | Seed on initial creation without overwriting future commits. |
+| S14 | [Outbound authorization support](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-outbound-auth.html) | Target-specific credential modes; no universal exchange requirement. |
+| S15 | [Native Guardrails example](https://github.com/aws-samples/sample-native-guardrails-for-bedrock-agentcore) | Guardrails applied to agent and MCP Gateway targets. |
+| S16 | [Gateway interceptor contracts](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-interceptors-types.html) | Actual payload/header and streaming contracts. |
+| S17 | [Service authorization reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_bedrock-agentcore.html) | Exact actions, resources, condition-key support, and dependent permissions. |
+| S18 | [AWS Agent Registry and Organizations](https://docs.aws.amazon.com/organizations/latest/userguide/services-that-can-integrate-agent-registry.html) | Later inventory integration; not a runtime permission grant. |
+
+[S1]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-gateway-condition-keys.html
+[S2]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-vpc-condition.html
+[S3]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-http-runtime.html
+[S4]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-security-best-practices.html
+[S5]: https://aws.amazon.com/blogs/machine-learning/secure-ai-agents-with-policy-and-lambda-interceptors-in-amazon-bedrock-agentcore-gateway/
+[S6]: https://aws.amazon.com/blogs/machine-learning/move-your-ai-agents-from-proof-of-concept-to-production-with-amazon-bedrock-agentcore/
+[S7]: https://github.com/awslabs/agentcore-samples/tree/main/02-use-cases/01-conversational-agents/lakehouse-agent
+[S8]: https://aws.amazon.com/blogs/machine-learning/implement-on-behalf-of-token-exchange-for-multi-tenant-agents-with-amazon-bedrock-agentcore-gateway/
+[S9]: https://github.com/awslabs/agentcore-samples/tree/main/02-use-cases/02-workflow-automation-agents/it-incident-response-agent
+[S10]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/example-policies-temporal.html
+[S11]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html
+[S12]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-code-deploy.html
+[S13]: https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-codecommit-repository-code.html
+[S14]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-outbound-auth.html
+[S15]: https://github.com/aws-samples/sample-native-guardrails-for-bedrock-agentcore
+[S16]: https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-interceptors-types.html
+[S17]: https://docs.aws.amazon.com/service-authorization/latest/reference/list_bedrock-agentcore.html
+[S18]: https://docs.aws.amazon.com/organizations/latest/userguide/services-that-can-integrate-agent-registry.html
+
+## 13. First coding-agent task
+
+Start with Phase 0 and a narrow change that establishes package boundaries and a runnable P1/P2 development fixture. Record actual platform limitations alongside the affected decision, then implement one proven path. Keep new catalog products opt-in until end-to-end acceptance passes. Do not start by globally attaching new denies, weakening the current boundary, or implementing custom RAR semantics.
