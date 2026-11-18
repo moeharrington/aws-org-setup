@@ -38,6 +38,8 @@ export interface LandingZoneConfig {
   readonly memberAccountEmailTemplate: string;
   readonly organizationMonthlyBudgetUsd: number;
   readonly memberAccountMonthlyBudgetUsd: number;
+  /** Per-account budget, keyed by member account name; overrides memberAccountMonthlyBudgetUsd. */
+  readonly memberAccountBudgetOverridesUsd?: Readonly<Record<string, number>>;
   readonly costAnomalyAlertThresholdUsd: number;
   /** AWS auto-creates one AWS-services monitor per account and allows only one, so we subscribe to it. */
   readonly servicesAnomalyMonitorArn: string;
@@ -53,6 +55,8 @@ export const landingZoneConfig: LandingZoneConfig = {
   memberAccountEmailTemplate: 'behbooei+lz-{name}@gmail.com',
   organizationMonthlyBudgetUsd: 50,
   memberAccountMonthlyBudgetUsd: 10,
+  // AgentCore probe: VPC interface endpoints are about $7.30/month each.
+  memberAccountBudgetOverridesUsd: { 'team-a-dev': 40 },
   costAnomalyAlertThresholdUsd: 5,
   servicesAnomalyMonitorArn: 'arn:aws:ce::537184156408:anomalymonitor/92d93871-c62e-4676-96e6-b5bb3ae84811',
   teams: [{ name: 'team-a', environments: ['dev', 'stg', 'prd', 'tooling'] }],
@@ -104,6 +108,9 @@ export const PIPELINE_ENVIRONMENTS = ['dev', 'stg', 'prd'] as const satisfies re
 /** Shared CodePipeline artifact bucket in every tooling account (CloudFormation Fn::Sub syntax). */
 export const PIPELINE_ARTIFACT_BUCKET_NAME = 'lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}';
 export const PIPELINE_ARTIFACT_BUCKET_PREFIX = 'lz-pipeline-artifacts-';
+
+export const memberAccountBudgetUsd = (config: LandingZoneConfig, accountName: string) =>
+  config.memberAccountBudgetOverridesUsd?.[accountName] ?? config.memberAccountMonthlyBudgetUsd;
 
 export const logBucketName = (config: LandingZoneConfig) => `lz-logs-${config.managementAccountId}-${config.homeRegion}`;
 

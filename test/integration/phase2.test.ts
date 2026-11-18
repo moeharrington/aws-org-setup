@@ -11,7 +11,7 @@ import {
   paginateListAccounts,
 } from '@aws-sdk/client-organizations';
 import { AssumeRoleCommand, GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
-import { ALERTS_TOPIC_NAME, landingZoneConfig as config, memberAccounts } from '../../config/landing-zone';
+import { ALERTS_TOPIC_NAME, landingZoneConfig as config, memberAccountBudgetUsd, memberAccounts } from '../../config/landing-zone';
 import { ORGANIZATION_ACCESS_ROLE_NAME, memberAccountBudgetName } from '../../lib/accounts-stack';
 
 const region = config.homeRegion;
@@ -74,11 +74,11 @@ describe('phase 2: member accounts', () => {
     }
   });
 
-  test('every member account has a $10 budget alerting to the alerts topic', async () => {
+  test('every member account has its configured budget alerting to the alerts topic', async () => {
     for (const member of expected) {
       const BudgetName = memberAccountBudgetName(member.name);
       const { Budget } = await budgets.send(new DescribeBudgetCommand({ AccountId: managementAccount, BudgetName }));
-      assert.equal(Number(Budget?.BudgetLimit?.Amount), config.memberAccountMonthlyBudgetUsd, BudgetName);
+      assert.equal(Number(Budget?.BudgetLimit?.Amount), memberAccountBudgetUsd(config, member.name), BudgetName);
       assert.deepEqual(Budget?.CostFilters?.LinkedAccount, [accounts.get(member.name)!.Id], BudgetName);
 
       const { Notifications } = await budgets.send(new DescribeNotificationsForBudgetCommand({ AccountId: managementAccount, BudgetName }));

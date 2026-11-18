@@ -160,4 +160,4 @@ can only test what dev exposes publicly (e.g. an HTTPS endpoint with a known URL
 - **Ending things:** terminating the pipeline product deletes the pipeline only. Terminating the repository product
   keeps the repository; ask the platform team to delete it.
 - **Costs:** Viewers and Deployers see each account's costs under **Billing and Cost Management** and in
-  **Cost Explorer**. Each account has a $10/month budget that alerts the platform team.
+  **Cost Explorer**. Each account has a $10/month budget ($40 for team-a-dev) that alerts the platform team.

@@ -299,13 +299,13 @@ describe('lz-accounts', () => {
     }
   });
 
-  test('each account has a $10 monthly budget filtered to that account', () => {
+  test('each account has a monthly budget filtered to that account ($40 for team-a-dev, $10 otherwise)', () => {
     const budgets = Object.values(template.findResources('AWS::Budgets::Budget'));
     assert.equal(budgets.length, byName.size);
     for (const [name, account] of byName) {
       const budget = budgets.find((b) => b.Properties.Budget.BudgetName === memberAccountBudgetName(name));
       assert.ok(budget, name);
-      assert.deepEqual(budget.Properties.Budget.BudgetLimit, { Amount: 10, Unit: 'USD' });
+      assert.deepEqual(budget.Properties.Budget.BudgetLimit, { Amount: name === 'team-a-dev' ? 40 : 10, Unit: 'USD' });
       assert.deepEqual(budget.Properties.Budget.CostFilters, { LinkedAccount: [{ 'Fn::GetAtt': [account.id, 'AccountId'] }] });
       for (const n of budget.Properties.NotificationsWithSubscribers) {
         assert.equal(n.Subscribers[0].SubscriptionType, 'SNS');

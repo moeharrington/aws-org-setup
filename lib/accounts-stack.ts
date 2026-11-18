@@ -2,7 +2,7 @@ import { RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
 import { CfnBudget } from 'aws-cdk-lib/aws-budgets';
 import { CfnAccount } from 'aws-cdk-lib/aws-organizations';
 import type { Construct } from 'constructs';
-import { memberAccounts, type LandingZoneConfig } from '../config/landing-zone';
+import { memberAccountBudgetUsd, memberAccounts, type LandingZoneConfig } from '../config/landing-zone';
 
 export interface AccountsStackProps extends StackProps {
   readonly config: LandingZoneConfig;
@@ -50,7 +50,7 @@ export class AccountsStack extends Stack {
           budgetName: memberAccountBudgetName(member.name),
           budgetType: 'COST',
           timeUnit: 'MONTHLY',
-          budgetLimit: { amount: config.memberAccountMonthlyBudgetUsd, unit: 'USD' },
+          budgetLimit: { amount: memberAccountBudgetUsd(config, member.name), unit: 'USD' },
           costFilters: { LinkedAccount: [account.attrAccountId] },
         },
         notificationsWithSubscribers: [
