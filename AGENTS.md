@@ -39,3 +39,35 @@ The app's `cdk.json` needs the `lz` bootstrap qualifier and the `lz-workload-bou
 - Use an L1 only when there is no L2, or the L2 can't model the case at all (e.g. a target kind outside its enum, a resource that must be conditional on a template parameter, or an L2 that adds policy you can't remove). Say why in one comment line.
 - Never use `CfnResource` when a typed `Cfn*` class exists.
 - Before writing an L1, check the module's L2s in `node_modules/aws-cdk-lib/<module>/lib/*.d.ts`; your memory of what exists is likely out of date.
+
+## Governance model
+
+Teams may build what they like within these layers:
+
+1. An SCP on a native condition key, where one exists.
+2. Otherwise an AWS Config organization rule. It is deployed from management and the admin runs it on demand. It detects; it does not block.
+3. Constructs make the compliant configuration the default.
+4. A resource too critical for teams to create is denied to Deployer by SCP and provided through Service Catalog. None for AgentCore yet.
+5. Everything else is team responsibility.
+
+Don't propose tag-based locks or a platform release path; both were piloted and rejected.
+
+## Current work
+
+AgentCore enablement. Status is the checkboxes in section 9 of
+[agentcore-enablement-plan-sandbox.md](agentcore-enablement-plan-sandbox.md); findings, decisions and lessons are in
+[docs/agentcore/phase0-evidence.md](docs/agentcore/phase0-evidence.md). Tick a box only when its evidence is recorded.
+
+## Gotchas
+
+- The user runs `aws sso login --profile lz-admin` (management, PlatformAdmin) or `--profile team-a-dev` (Deployer).
+  Deployer acts only through CloudFormation; for manual cleanup in a member account, assume
+  `OrganizationAccountAccessRole` from `lz-admin`.
+- Before a management deploy, create and read the change set:
+  `npx cdk deploy <stack> --exclusively --method=prepare-change-set --require-approval never --profile lz-admin`.
+  Pointing a create-only property (e.g. `AWS::SSO::Assignment` `PrincipalId`) at a different expression replaces the
+  resource even when the value is unchanged, and replacing an assignment removes the access.
+- Catalog product versions are locked: any template change needs a new version in `product-stack-snapshots/`.
+- Team stack names must not start with `lz-`; the SCPs protect that prefix.
+- The AgentCore probe suites (`npm run verify:agentcore:{probe,pilot,guardrails,identity,invocation}`) need the deployed probe
+  stack in team-a-dev. Run them one at a time: the guardrail suite adds temporary policies.

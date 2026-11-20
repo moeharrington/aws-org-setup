@@ -10,7 +10,9 @@ import { Code, Function, Runtime as LambdaRuntime } from 'aws-cdk-lib/aws-lambda
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-import { PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements } from './gateway-guardrails';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+import { PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements, runtimeNetworkStatements } from './gateway-guardrails';
 import { AGENTS_API, TOOLS_API, USERS_GROUP, USER_HEADER, USER_TOKEN_HEADER } from './identity';
 
 // Phase 0a/0b AgentCore feasibility probe for team-a-dev (see agentcore-enablement-plan-sandbox.md).
@@ -287,15 +289,31 @@ const agentTarget = new agentcore.CfnGatewayTarget(stack, 'AgentTarget', {
   targetConfiguration: { http: { agentcoreRuntime: { arn: runtime.agentRuntimeArn, qualifier: 'DEFAULT' } } },
   credentialProviderConfigurations: [{ credentialProviderType: 'GATEWAY_IAM_ROLE' }],
 });
+
+// P3: an SNS event reaches the agent through a trigger Lambda that calls the ingress gateway with its own role.
+const eventsTopic = new sns.Topic(stack, 'Events', { topicName: 'agentcore-probe-events' });
+const triggerLogs = functionLogs('Trigger');
+const trigger = new NodejsFunction(stack, 'Trigger', {
+  runtime: LambdaRuntime.NODEJS_22_X,
+  entry: join(__dirname, 'trigger', 'index.mjs'),
+  environment: { INGRESS_GATEWAY_URL: ingressGateway.gatewayUrl!, AGENT_TARGET },
+  timeout: Duration.minutes(3),
+  retryAttempts: 0,
+  logGroup: triggerLogs,
+});
+eventsTopic.addSubscription(new subscriptions.LambdaSubscription(trigger));
+ingressGateway.grantInvoke(trigger);
+
 const ingressCallers = ingressEngine.addPolicy('IngressCallers', {
   policyName: 'ingress_callers',
-  description: 'The probe client may invoke the agent through the ingress gateway.',
+  description: 'The probe client and the event trigger may invoke the agent through the ingress gateway.',
   statement: agentcore.PolicyStatement.fromCedar(`permit(
   principal is AgentCore::IamEntity,
   action == AgentCore::Action::"${AGENT_TARGET}___POST:/invocations",
   resource == AgentCore::Gateway::"${ingressGateway.gatewayArn}"
 ) when {
-  principal.id == "${assumedRole(probeClient)}"
+  principal.id == "${assumedRole(probeClient)}" ||
+  principal.id == "${assumedRole(trigger.role!)}"
 };`),
 });
 ingressCallers.node.addDependency(agentTarget);
@@ -436,7 +454,7 @@ pilotCaller.addToPrincipalPolicy(new iam.PolicyStatement({
   ],
   resources: [workloadIdentities, `${workloadIdentities}/workload-identity/${PILOT_GATEWAY_PREFIX}*`],
 }));
-for (const statement of gatewayGuardrailStatements(['ENFORCE'], [discoveryUrl])) {
+for (const statement of [...gatewayGuardrailStatements(['ENFORCE'], [discoveryUrl]), ...runtimeNetworkStatements()]) {
   pilotCaller.addToPrincipalPolicy(iam.PolicyStatement.fromJson(statement));
 }
 
@@ -452,6 +470,9 @@ const outputs: Record<string, string> = {
   RuntimeId: runtime.agentRuntimeId,
   RuntimeRoleArn: runtime.role.roleArn,
   ToolFunctionName: toolFunction.functionName,
+  EventsTopicArn: eventsTopic.topicArn,
+  TriggerFunctionName: trigger.functionName,
+  TriggerLogGroup: triggerLogs.logGroupName,
   ToolTargetName: TOOL_TARGET,
   ProbeClientRoleArn: probeClient.roleArn,
   SubnetAzId: subnet.attrAvailabilityZoneId,

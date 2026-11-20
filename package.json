@@ -23,7 +23,8 @@
     "verify:agentcore:probe": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/probe.test.ts",
     "verify:agentcore:pilot": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/condition-keys.test.ts",
     "verify:agentcore:guardrails": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/guardrails.test.ts",
-    "verify:agentcore:identity": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/identity.test.ts"
+    "verify:agentcore:identity": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/identity.test.ts",
+    "verify:agentcore:invocation": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/invocation.test.ts"
   },
   "dependencies": {
     "aws-cdk-lib": "^2.276.0",

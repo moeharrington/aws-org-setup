@@ -96,7 +96,11 @@ def converse(prompt, gateway):
     messages = [{"role": "user", "content": [{"text": prompt}]}]
     calls = []
     for _ in range(5):
-        message = bedrock.converse(modelId=MODEL_ID, messages=messages, toolConfig=tool_config)["output"]["message"]
+        # Greedy decoding: Nova's documented fix for "invalid sequence as part of ToolUse".
+        message = bedrock.converse(
+            modelId=MODEL_ID, messages=messages, toolConfig=tool_config,
+            inferenceConfig={"temperature": 0}, additionalModelRequestFields={"inferenceConfig": {"topK": 1}},
+        )["output"]["message"]
         messages.append(message)
         uses = [block["toolUse"] for block in message["content"] if "toolUse" in block]
         if not uses:

@@ -7,6 +7,19 @@ export const PILOT_GATEWAY_PREFIX = 'agentcore-probe-pilot-';
 const GATEWAY_WRITES = ['bedrock-agentcore:CreateGateway', 'bedrock-agentcore:UpdateGateway'];
 const exceptPlatform = { ArnNotLike: { 'aws:PrincipalArn': PLATFORM_PRINCIPALS } };
 
+const RUNTIME_WRITES = ['bedrock-agentcore:CreateAgentRuntime', 'bedrock-agentcore:UpdateAgentRuntime'];
+
+// AC-06: Runtimes run in VPC mode; which subnets and egress they use is checked by AWS Config.
+export const runtimeNetworkStatements = () => [
+  {
+    Sid: 'RequireRuntimeVpc',
+    Effect: 'Deny',
+    Action: RUNTIME_WRITES,
+    Resource: '*',
+    Condition: { Null: { 'bedrock-agentcore:subnets': 'true' }, ...exceptPlatform },
+  },
+];
+
 export const gatewayGuardrailStatements = (policyEngineModes: string[], approvedDiscoveryUrls: string[]) => [
   {
     Sid: 'RequireGatewayPolicyEngine',

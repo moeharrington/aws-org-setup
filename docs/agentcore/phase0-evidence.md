@@ -1,14 +1,15 @@
 # AgentCore Phase 0 evidence (team-a-dev, us-east-1)
 
 Results of the feasibility probes for [agentcore-enablement-plan-sandbox.md](../../agentcore-enablement-plan-sandbox.md):
-IAM-only (Phase 0a) recorded 2026-11-17/18, Cognito identity (Phase 0b) recorded 2026-11-20.
+IAM-only (Phase 0a) recorded 2026-11-17/18, Cognito identity (Phase 0b) recorded 2026-11-20, P3 invocation chain and
+requirement mapping recorded 2026-11-20.
 
 ## Baseline
 
 | Item | Value |
 | --- | --- |
-| Reviewed commit | `af2345d` (`main`, unchanged; all AgentCore work below is uncommitted) |
-| Other uncommitted changes | team-a-dev budget $10 -> $40 (`config/landing-zone.ts`, `lib/accounts-stack.ts`, deployed), `AGENTS.md` |
+| Reviewed commit | `af2345d`; Phase 0 work committed through `510e072` |
+| Other changes since review | team-a-dev budget $10 -> $40; `AGENTS.md`; workforce moved from Asgardeo to the Identity Center directory ([identity-center-users.md](../identity-center-users.md)) |
 | CDK | `aws-cdk-lib` 2.276.0 (`aws-bedrockagentcore` L1 + L2), CLI 2.1148.1 |
 | Added devDependencies | `@aws-sdk/client-bedrock-agentcore` and `-control` 3.1171.0, `@smithy/signature-v4` 5.7.5, `@smithy/hash-node` 4.5.2 |
 | Runtime | ZIP, Python 3.13, arm64, `bedrock-agentcore` 1.26.0 ([requirements.txt](../../test/agentcore-probe/agent/requirements.txt)) |
@@ -20,16 +21,18 @@ IAM-only (Phase 0a) recorded 2026-11-17/18, Cognito identity (Phase 0b) recorded
 | Command | Test | Result |
 | --- | --- | --- |
 | `npm run verify:agentcore:probe` | [probe.test.ts](../../test/agentcore-probe/probe.test.ts) | 14/14 |
-| `npm run verify:agentcore:pilot` | [condition-keys.test.ts](../../test/agentcore-probe/condition-keys.test.ts) | 21/21 |
+| `npm run verify:agentcore:pilot` | [condition-keys.test.ts](../../test/agentcore-probe/condition-keys.test.ts) | 25/25 |
 | `npm run verify:agentcore:guardrails` | [guardrails.test.ts](../../test/agentcore-probe/guardrails.test.ts) | 12/12 |
 | `npm run verify:agentcore:identity` | [identity.test.ts](../../test/agentcore-probe/identity.test.ts) | 14/14 |
+| `npm run verify:agentcore:invocation` | [invocation.test.ts](../../test/agentcore-probe/invocation.test.ts) | 3/3 |
 
-All four need the probe stack ([app.ts](../../test/agentcore-probe/app.ts)) and `lz-admin` SSO credentials. The
+All five need the probe stack ([app.ts](../../test/agentcore-probe/app.ts)) and `lz-admin` SSO credentials. The
 guardrail and pilot tests create temporary resources (`guardrail_probe_*` policies, `agentcore-pilot-*` gateways) and
 delete them; the identity test creates and deletes synthetic Cognito users. None are part of `verify:all`.
 
 Topology: HTTP ingress gateway (AWS_IAM, policy engine ENFORCE) -> Runtime (VPC mode, isolated subnet, 1 AZ) -> MCP
-tools gateway (AWS_IAM, policy engine ENFORCE) -> Lambda (`get_inventory`, `delete_item`).
+tools gateway (AWS_IAM, policy engine ENFORCE) -> Lambda (`get_inventory`, `delete_item`). P3 adds an SNS topic and a
+trigger Lambda in front of the ingress gateway.
 
 ## Findings
 
@@ -43,7 +46,7 @@ tools gateway (AWS_IAM, policy engine ENFORCE) -> Lambda (`get_inventory`, `dele
 | Schema validation | After Cedar: a permitted call with wrong argument types returns `isError` with a `ValidationException`. |
 | Unsigned request | 401. |
 | Direct Runtime invocation | Denied by the Runtime resource policy (only the ingress gateway role allowed), despite an identity grant. |
-| Direct Lambda invocation | **GAP**: any principal with `lambda:InvokeFunction` bypasses Cedar. Lambda resource policies cannot deny; Phase 1 needs a boundary/SCP control. |
+| Direct Lambda invocation | The tool Lambda has no resource policy; only the tools gateway role has an identity grant (from the L2 Lambda target). A caller without a grant is denied. A principal with `lambda:InvokeFunction` on it, such as an account administrator, can still call it directly and bypass Cedar (probe `GAP` test): team responsibility, flagged by the Phase 1 AWS Config check. See [Event invocation (P3)](#event-invocation-p3). |
 | Ingress gateway without a policy engine | Would be denied by the proposed SCP; the probe ingress now has its own engine with an `ingress_callers` permit. |
 | Streaming via ingress (no output guardrail) | Incremental: chunks at 4.0/5.0/6.0/7.0 s, `text/event-stream`. |
 | Egress | No internet from the isolated subnet (request times out); Bedrock, Logs, gateway and S3 via endpoints. |
@@ -62,6 +65,30 @@ identity policy on a pilot role and offline with `SimulateCustomPolicy`.
 - `CreateGateway` creates a workload identity with the caller's credentials. The caller needs
   `bedrock-agentcore:CreateWorkloadIdentity` (plus Get/Update/Delete) on `workload-identity-directory/default*`.
 - One policy engine can be attached to several gateways.
+
+### Runtime network (AC-06)
+
+Same pilot role and method; the draft is `runtimeNetworkStatements` in
+[gateway-guardrails.ts](../../test/agentcore-probe/gateway-guardrails.ts): one `Null` statement that requires VPC mode.
+
+- `bedrock-agentcore:subnets` and `securityGroups` are populated on `CreateAgentRuntime` and `UpdateAgentRuntime`.
+  Denied: `PUBLIC` mode and no network configuration (key missing). VPC mode with any subnet and security group is not
+  denied; which subnets and egress a Runtime uses is an AWS Config check ([Decisions](#decisions)).
+- Authorization runs before existence checks: `UpdateAgentRuntime` to `PUBLIC` with an unknown Runtime ID returns the
+  explicit deny.
+- `networkConfiguration` is optional on `UpdateAgentRuntime`. With the `Null` statement every update must restate the
+  VPC configuration.
+- Access Analyzer accepts the gateway and Runtime drafts combined as an SCP (no errors or security warnings), at
+  2,065 characters minified: one SCP within the 5,120-character limit.
+
+### Event invocation (P3)
+
+| Question | Result |
+| --- | --- |
+| SNS -> trigger Lambda -> ingress gateway -> Runtime -> tools gateway -> Lambda | Works. The trigger SigV4-signs `POST /<target>/invocations` with its own role, and the ingress Cedar policy permits that role. Result logged by the trigger after about 12.7-16.6 s warm. |
+| Trigger resource policy | One statement: `sns.amazonaws.com` with the topic as `AWS:SourceArn`. |
+| Tool Lambda grants | No resource policy. A caller without an identity grant gets `AccessDeniedException` on the tool and trigger Lambdas. |
+| Result store | The probe uses the trigger log. Phase 3 needs the status store, DLQ and idempotency from section 9. |
 
 ### Guardrails in AgentCore Policy
 
@@ -99,6 +126,45 @@ The agent forwards it to the user-tools gateway (JWT: tools audience, exchange c
 | REQUEST interceptor on an HTTP gateway | Creating a Cedar policy lists the dynamic Runtime target's tools over MCP through the interceptor (`event.mcp`, not `event.http`). The interceptor must pass `initialize`/`tools/list` through, or policy creation fails. |
 | Isolation | Each user gets only their own records. Client-supplied user-token and user headers are overridden; tool arguments and prompts naming another user return only the caller's records. The agent receives the exchanged-token header, not the caller's bearer token. |
 
+## Requirement mapping
+
+Where each baseline requirement (plan section 4) is enforced, strongest layer first: SCP native keys (live-tested with
+the pilot role), AWS Config organization rules run on demand by the admin (Phase 1, not built yet), construct defaults,
+and team responsibility. No AgentCore resource is Service Catalog-only for now.
+
+| ID | SCP native key | AWS Config check (Phase 1, manual) | Construct default | Team responsibility | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| AC-01 | `GatewayAuthorizerType` in `AWS_IAM`/`CUSTOM_JWT` (missing denied); `DiscoveryUrl` approved for `CUSTOM_JWT` only | `CUSTOM_JWT` gateway without allowed clients or audience | Cognito authorizer with allowed clients and scopes; Cedar permits naming the IAM callers | User pool configuration (pre-token trigger, scopes); which callers the permits name | pilot: live Create/UpdateGateway; identity: gateway rejections |
+| AC-02 | `PolicyEngineArn` required; `PolicyEngineMode` `ENFORCE` (dev variant also `LOG_ONLY`) | Policy with `enforcementMode` `LOG_ONLY` outside dev | Engine attached in `ENFORCE`; baseline `forbid` rules | Policy content; teams can change or delete their own policies (no key covers policy content) | pilot: live gateway cases; guardrails |
+| AC-03 | None (`RuntimeAuthorizerType` exists, not piloted: P1-P3 call Runtimes through a gateway with IAM) | Runtime without a gateway-only resource policy; tool Lambda behind a gateway target with a resource-policy statement or invocable by roles other than the gateway role | Runtime resource policy allows only the front-door gateway roles; tool Lambdas granted only to the gateway role, no resource policy; trigger invocable only by its topic | Not granting other invokers; administrator roles can still invoke tool Lambdas directly | probe: direct Runtime, `GAP`; invocation: trigger policy, tool Lambda grants |
+| AC-04 | None specific to AgentCore; `iam:PassRole` scoping and the `lz-workload-boundary` boundary as today | None | Separate Runtime, gateway, tool and interceptor roles; exchange secret readable only by the interceptor | Grants added outside the constructs | identity: token exchange |
+| AC-05 | The AC-01, AC-02 and AC-06 keys apply to every gateway and Runtime write, including team CloudFormation; existing landing-zone protections; Config recorder and evaluator role protected (Phase 1) | The checks in this table detect weakening after the fact | Secure defaults | Everything without a key or a check. A resource too critical for teams would be denied to Deployer and CloudFormation by SCP and provided through Service Catalog; none for now | pilot |
+| AC-06 | `bedrock-agentcore:subnets` required on Create/UpdateAgentRuntime (VPC mode) | Runtime subnet with a route to an internet or NAT gateway | Network construct: isolated subnets and endpoints, no internet egress (simulated central egress) | Subnet and security group choice. VPC-attached Runtime is not private ingress. Gateway target network keys (`PrivateEndpointType`, `ResourceConfigurationIdentifier`) exist but are not piloted; no VPC targets in Phase 1 | pilot: AC-06; probe: egress |
+| AC-07 | None | None | Target schemas; Cedar default deny; interceptor overwrites client-supplied security fields | User context derived from the token in tools; discovery filtering is cosmetic | identity: isolation; probe: schema validation, Cedar default |
+| AC-08 | None | None | Guardrail policies in the gateway's engine | No output guardrails on streaming paths; `suppressOutput` withholds rather than redacts | guardrails |
+| AC-09 | None | None | Log delivery (`configureLoggingDelivery`), short retention; organization CloudTrail | Token and payload redaction in application code | probe: logs; guardrails: policy decision logs |
+| AC-10 | None | None | Runtime lifecycle defaults; team budgets | Budgets are alerts, not limits; P3 DLQ, idempotency and replay in Phase 3 | cost-alerts stack; Phase 3 |
+| AC-11 | None | None | Catalog product version snapshots (`product-stack-snapshots/`) | Pinned application dependencies (`requirements.txt`, lockfile) | unit tests (snapshots) |
+
+## Decisions
+
+Recorded 2026-11-20 for Phase 1. Platform scope stays minimal until the account quota increase allows more accounts.
+
+| Choice | Decision |
+| --- | --- |
+| Network/egress | No Transit Gateway. Central egress is simulated: workload VPC with private isolated subnets in 1 AZ (dev) and interface endpoints, no internet egress. The network construct takes an egress profile so a central-egress binding can replace it later. |
+| Frontend callback hosting | Private S3 bucket behind CloudFront (origin access control) on the default `*.cloudfront.net` HTTPS domain, which Cognito callbacks require. Within the CloudFront and S3 free tiers for the sandbox. |
+| Log retention/encryption | Short retention (days, as in the PoC config) with AWS-managed encryption. A customer-managed KMS key only where a service requires one. |
+| Model allowlist | Amazon Nova Lite (`us.amazon.nova-lite-v1:0`); model calls guarded by the organization Bedrock policy. |
+| Package distribution | npm workspace package in this repository in Phase 1; CodeArtifact in tooling in Phase 2. |
+| Publishing identity | PlatformAdmin, locally. A dedicated release role and pipeline come with the additional accounts. |
+| Governance model | SCP wherever a native key exists; AWS Config where it doesn't; constructs make the compliant path the default; a resource too critical for teams to create is removed from Deployer and CloudFormation permissions and provided through Service Catalog; the rest is team responsibility. |
+| Service Catalog-only AgentCore resources | None for now. |
+| Detective checks | Organization AWS Config custom Lambda rules deployed from the management account and run on demand by the admin (`lz-admin`, through `OrganizationAccountAccessRole`). Member accounts get a recorder limited to the AgentCore types the rules evaluate, at daily frequency. Built in Phase 1 after a spike on recorder requirements and cost. |
+| Runtime network | SCP requires VPC mode; AWS Config checks the subnets and their egress. |
+| Tool Lambdas | The construct grants invoke only to the gateway role; AWS Config flags other invokers; otherwise team responsibility. |
+| Rejected | Tag-based locks (`lz-agentcore-protected`, `lz-agentcore-invoker`) and a platform release path for AgentCore resources, piloted 2026-11-20. |
+
 ## Pricing (us-east-1, AWS Price List API, 2026-11-18)
 
 | Item | Price |
@@ -126,3 +192,5 @@ about $22/month. Everything else is per request.
 - The gateway closes idle keep-alive connections; clients should retry `ECONNRESET` once.
 - A resource can have only one log delivery source per account ("This ResourceId has already been used in another
   Delivery Source"). Replacing a delivery source (new logical ID or name) needs two deploys: remove it, then add the new one.
+- Nova Lite raises `ModelErrorException` ("invalid sequence as part of ToolUse") when a prompt asks for a tool argument
+  that isn't in the schema. Agents use greedy decoding (`temperature` 0, `topK` 1) and must handle the error.

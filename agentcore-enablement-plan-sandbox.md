@@ -79,33 +79,30 @@ Maintain these control IDs in code/test metadata so the requirements, constructs
 | ID | Required outcome | Enforcement and implementation work |
 | --- | --- | --- |
 | AC-01 | Only approved callers enter gateways. | Configure explicit IAM or JWT authentication. JWT profiles specify the approved issuer, audience, clients/scopes as appropriate. Use documented Gateway create/update condition keys to constrain auth configuration. Apply issuer conditions only to JWT profiles, not to IAM gateways. |
-| AC-02 | Authorization remains active in production. | Associate an approved policy engine in `ENFORCE`; reject missing or unapproved engines and mode changes. Use explicit baseline `forbid` rules where appropriate. Protect the policies themselves: an engine ARN in an allowlist is insufficient if a team can replace its policies. `LOG_ONLY` is limited to controlled validation. |
-| AC-03 | Protected invocations use the governed path. | Restrict Runtime invocation to its approved Gateway: IAM resource-policy denial of other callers or the documented JWT workload restriction, depending on the profile. Restrict tool backend invocation and protect the relevant role trusts/resource policies. Test direct Runtime and backend paths. |
+| AC-02 | Authorization remains active in production. | Associate an approved policy engine in `ENFORCE`; reject missing or unapproved engines and mode changes. Use explicit baseline `forbid` rules where appropriate. No condition key covers policy content: the constructs supply the baseline policies, AWS Config flags `LOG_ONLY` policies outside dev, and the rest is team responsibility. `LOG_ONLY` is limited to controlled validation. |
+| AC-03 | Protected invocations use the governed path. | Restrict Runtime invocation to its approved Gateway: IAM resource-policy denial of other callers or the documented JWT workload restriction, depending on the profile. The constructs grant tool backend invocation only to the gateway role; AWS Config flags other invokers and Runtimes without a gateway-only resource policy. Test direct Runtime and backend paths. |
 | AC-04 | Workload authority is limited and attributable. | Separate Runtime, Gateway, tool, build, and test roles. Scope `PassRole`, credential-provider access, data permissions, and model access. Keep workload roles bounded. Grant external token retrieval only to the designated workloads and providers. |
-| AC-05 | Protected configuration cannot be weakened through ordinary team deployment. | Protect platform-owned policy resources, interceptors, authorizers, resource policies, release jobs, roles, configuration, and their backing artifacts. Use action-level IAM/SCP controls and a constrained release path for properties without suitable IAM condition keys. |
-| AC-06 | Network paths follow the selected profile. | Provide approved subnets, security groups, endpoints, and controlled external egress. Apply supported VPC condition keys to the operations that support them. VPC-attached Runtime is not evidence of private ingress. Internal-tool and approved-SaaS profiles have different outbound connectivity needs. |
+| AC-05 | Baseline configuration is not weakened unnoticed. | SCP native keys apply to every write path, including team CloudFormation. Where no key exists, AWS Config organization rules detect weakening when the admin runs them. A resource too critical for teams to create is denied to Deployer and the CDK execution roles and provided through Service Catalog (none for AgentCore now). Protect the Config recorder, delivery channel, and evaluator role. |
+| AC-06 | Network paths follow the selected profile. | Provide approved subnets, security groups, endpoints, and controlled external egress. Require Runtime VPC mode with the `bedrock-agentcore:subnets` key; AWS Config checks which subnets and egress a Runtime uses. VPC-attached Runtime is not evidence of private ingress. Internal-tool and approved-SaaS profiles have different outbound connectivity needs. |
 | AC-07 | Tool requests have explicit contracts and trusted authorization context. | Register schemas; authorize actual tool calls; derive user/tenant context from authenticated identity in trusted code. Overwrite client-supplied security fields. Discovery filtering improves the client experience but does not replace invocation authorization. |
 | AC-08 | Content controls apply to the paths the pattern advertises. | Attach the approved Bedrock Guardrail to declared content-bearing fields and paths. Implement response redaction only where the protocol/streaming contract supports it. Test the configured paths, failures, and bypass attempts. |
 | AC-09 | Security-relevant activity is observable. | Enable supported Runtime/Gateway traces, policy decisions, metrics, and configuration auditing. Redact tokens, secrets, and sensitive payloads. Set log access, retention, encryption profile, alerts, and ownership explicitly. |
 | AC-10 | Usage, data, and lifecycle are bounded. | Set supported limits/timeouts, cost alerts, retention/deletion policies, failure handling, and revocation procedures. Optional Memory requires application-managed user/session ownership and scoped access. Cost alerts are not a hard execution or spending limit. |
-| AC-11 | Delivered artifacts and declarations are identifiable. | Pin application dependencies, library and starter versions, schemas, security configuration, and artifact hashes. Record advisory references for changes requiring review. Protect evidence and release manifests from workload-code modification. |
+| AC-11 | Delivered artifacts and declarations are identifiable. | Pin application dependencies, library and starter versions, schemas, security configuration, and artifact hashes. Record advisory references for changes requiring review. Keep evidence and release manifests in pipeline-owned storage that workload code cannot write. |
 
 AWS documents relevant Gateway condition keys including `GatewayAuthorizerType`, `DiscoveryUrl`, `PolicyEngineArn`, `PolicyEngineMode`, target/credential type, and selected network fields [S1]. Runtime/tool VPC controls have a separate operation-specific support matrix [S2]. Implement each requirement with the correct missing-key behavior; independently deny missing required values and unsupported values where necessary. Test separate failure cases rather than relying on one statement whose conditions inadvertently require every failure at once.
 
 ### Enforcement boundary in this repository
 
-Use two complementary paths:
+Enforce in layers, strongest first:
 
-1. **Organizational guardrails** apply regardless of which CDK library a team uses. Apply them to direct API, console, CDK/CloudFormation, and pipeline paths in the relevant accounts.
-2. **Supported pattern delivery** assembles the compliant deployment and provides security-reviewed configuration and application examples.
+1. **SCP native keys.** Organizational guardrails on documented condition keys apply to direct API, console, CDK/CloudFormation, and pipeline paths alike, whichever library a team uses.
+2. **AWS Config organization rules** for requirements without a key: custom Lambda rules deployed from the management account and run on demand by the admin. They detect; they do not block.
+3. **Constructs** make the compliant configuration the default. Importing a package does not make arbitrary application code compliant.
+4. **Service Catalog-only resources.** A resource too critical for teams to create is denied to Deployer and the CDK execution roles by SCP and provided through a Service Catalog product. None for AgentCore now.
+5. **Team responsibility** for everything else, stated in each pattern's documentation.
 
-Preserve team freedom to build within the landing-zone boundary. Do not claim arbitrary application code remains compliant just because it imports a package. Conversely, any outcome advertised as mandatory must have an enforcement boundary beyond an editable team construct.
-
-For security fields not enforceable with IAM condition keys, implement a platform-owned release job that accepts a validated workload declaration and immutable artifact reference. It composes those with protected security configuration. Do not give arbitrary team code an exempt role that can execute unrestricted CDK, change its own buildspec, choose an arbitrary execution role, or update the validation code.
-
-The existing general CDK execution role must not become the exception to new AgentCore protections. Provision any narrowly privileged AgentCore security/release roles through platform-owned StackSets, with explicit trust and boundary decisions. Protect role creation as well as modification. Protect the underlying Lambda code/aliases, policy documents, source objects, and configuration—not just the Gateway ARN. Bootstrap/service-linked-role requirements and recovery paths must be included in testing.
-
-Assign one lifecycle owner to each resource. The trusted pattern assembly/release path owns protected Runtime/Gateway configuration and its CloudFormation stacks; the ordinary application CDK path owns permitted business resources and supplies artifact references and declarations. The trusted job runs platform-owned construct/template code, treats workload schemas/manifests as validated data, and imports only approved resource references. It must not execute a team's CDK app with the security role. Protect updates to the owning CloudFormation stacks as well as direct service APIs. Do not have an imperative application release job and CloudFormation independently mutate the same Runtime artifact/configuration and drift against each other. Define this split in the construct API and starter pipeline before advertising mandatory configuration protection.
+Teams keep the freedom to build within the landing-zone boundary. An outcome advertised as mandatory needs layer 1 or 4; layer 2 makes drift visible but does not prevent it. Protect the compliance recording itself: an SCP denies stopping, deleting, or changing the Config recorder and delivery channel, and the evaluator role (`lz-config-*`) joins the protected roles. Service-linked-role requirements and recovery paths are part of testing. Tag-based locks and a platform release path were piloted and rejected ([phase0-evidence.md](docs/agentcore/phase0-evidence.md#decisions)).
 
 ## 5. Deployment topology and CDK library
 
@@ -139,7 +136,7 @@ Public configuration should include workload identity/name, owner, environment, 
 
 For the PoC, a pinned `npm pack` artifact in the starter's `vendor/` directory is an acceptable package distribution path. Include its integrity in the lockfile. This avoids making an unpublished private registry a hidden prerequisite. Later adopt the organization's private package registry without publishing private infrastructure code publicly.
 
-Support both direct library consumption for ordinary permitted infrastructure and the trusted assembly entry point for protected resources. A starter can synthesize the complete reference for local verification, but production provisioning of protected components must use the supported ownership path above. Document the binding between application outputs, the validated declaration, and the protected assembly so that this is a usable deployment flow rather than two disconnected templates.
+Teams consume the library directly in their own CDK app, and the starter deploys the complete reference through the team pipeline. If a resource later becomes Service Catalog-only, the starter references the provisioned product's outputs instead of creating it.
 
 ## 6. Initial patterns
 
@@ -198,9 +195,11 @@ Proposed locations; keep the root app's current purpose and update TypeScript/pa
 | Location | Planned change |
 | --- | --- |
 | `config/landing-zone.ts` plus new `config/agentcore.ts` | Opt-in teams/environments, baseline rollout state/version, approved auth/network profiles, resource references, and operational defaults. No plaintext secrets or hard-coded new account IDs. |
-| `lib/agentcore-baseline-stack.ts` | Account-level AgentCore setup, protected release/security roles, required parameters, and baseline deployment wiring using the existing StackSet approach. |
-| `lib/service-control-policies-stack.ts` | Add scoped AgentCore guardrails and protections. Check document size/attachment quotas and preserve current unrelated policies. |
-| `lib/workload-baseline-stack.ts` | Extend protected roles/boundaries and narrowly scoped catalog/release permissions. Avoid giving the existing launch role general administration. |
+| `lib/agentcore-baseline-stack.ts` | Account-level AgentCore prerequisites through the existing StackSet approach: a Config recorder limited to the AgentCore resource types the rules evaluate (daily), its delivery channel, the `lz-config-evaluator` role the management evaluator Lambda assumes, and required parameters. |
+| `lib/agentcore-compliance-stack.ts` | Management account: the evaluator Lambda and `CfnOrganizationConfigRule`s (no L2 exists) for checks without SCP keys, excluding accounts without AgentCore. `npm run scan:agentcore` starts an evaluation and prints non-compliant resources. |
+| `lib/organization-services-stack.ts` | Trusted access for `config-multiaccountsetup.amazonaws.com`, which organization Config rules require. |
+| `lib/service-control-policies-stack.ts` | Add the AgentCore native-key guardrails and `ProtectComplianceRecording`. Check document size/attachment quotas and preserve current unrelated policies. |
+| `lib/workload-baseline-stack.ts` | Add `lz-config-*` to the protected role patterns. Avoid giving the existing launch role general administration. |
 | `lib/landing-zone.ts` | Wire opt-in AgentCore stacks and sequencing. Account prerequisites precede enabled products; ready patterns precede broad enforcement. |
 | `packages/agentcore-constructs/` | Versioned library, baseline constructs, pattern constructs, package tests, build, and release metadata. |
 | `starters/agentcore/{governed-mcp,user-context-agent,event-driven-agent}/` | Complete CDK app, Python code where needed, pinned dependencies, configuration, local instructions, checks, and safe synthetic data. |
@@ -254,30 +253,32 @@ Keep the existing optional team check stages unchanged for generic workloads. Ag
 
 ### Phase 0 Confirm the supported implementation path
 
-- [ ] Confirm `main`, applicable instructions, and the actual dependency lockfile; record differences from the reviewed commit.
-- [ ] Confirm Region availability, relevant quotas, supported Runtime/Guardrail/model versions, and required CloudFormation/CDK properties. Record any API-only gaps with a bounded resolution.
-- [ ] Prove a ZIP-based Python Runtime and Gateway Runtime target using pinned CDK resources. Validate buffered versus streaming requirements; do not promise HTTP response interception for untested streaming paths.
+- [x] Confirm `main`, applicable instructions, and the actual dependency lockfile; record differences from the reviewed commit.
+- [x] Confirm Region availability, relevant quotas, supported Runtime/Guardrail/model versions, and required CloudFormation/CDK properties. Record any API-only gaps with a bounded resolution.
+- [x] Prove a ZIP-based Python Runtime and Gateway Runtime target using pinned CDK resources. Validate buffered versus streaming requirements; do not promise HTTP response interception for untested streaming paths.
 - [x] Prove Cognito OIDC sign-in and the two-gateway audience contract with two synthetic users.
-- [ ] Validate the IAM invocation chain for P3 and no-bypass restrictions for the selected Runtime auth profiles.
-- [ ] Map each baseline requirement to a native key, protected resource/release control, or advisory/application responsibility. Live-test new SCP keys with a pilot role before relying on them.
-- [ ] Choose the initial internal network/egress configuration, frontend callback hosting, log retention/encryption, model allowlist, package distribution, and publishing identity. Use the repository's current accounts; do not create new ones as a hidden prerequisite.
+- [x] Validate the IAM invocation chain for P3 and no-bypass restrictions for the selected Runtime auth profiles. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#event-invocation-p3): the chain works; direct Runtime calls are denied by its resource policy; a caller without a grant cannot invoke the tool or trigger Lambdas, while principals with `lambda:InvokeFunction` can, which is team responsibility flagged by AWS Config.)
+- [x] Map each baseline requirement to a native SCP key, AWS Config check, construct default, or team responsibility. Live-test new SCP keys with a pilot role before relying on them. (Mapping in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#requirement-mapping).)
+- [x] Choose the initial internal network/egress configuration, frontend callback hosting, log retention/encryption, model allowlist, package distribution, and publishing identity. Use the repository's current accounts; do not create new ones as a hidden prerequisite. (Decisions in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#decisions).)
 
 **Exit:** a small technical evidence record and runnable probes settle these choices. Unsupported features stay out of advertised profiles. Delegated OBO, token-cache behavior, and RAR preservation are not silently marked supported by a successful JWT sign-in.
 
 ### Phase 1 Shared controls and one working producer/consumer
 
-- [ ] Add opt-in configuration, the shared construct package, and protected account prerequisites.
-- [ ] Add AC-01–AC-11 enforcement/configuration appropriate to P1 and P2; implement only the adapters exercised by the reference applications.
+- [ ] Spike organization Config rules in team-a-dev before building them: whether the AgentCore types (Runtime, Gateway, GatewayTarget, Policy) are recordable and which configuration item IDs and fields they carry (otherwise a periodic rule lists them through the API); whether a change-triggered custom Lambda rule works with a DAILY recorder; whether an on-demand evaluation re-evaluates every resource and can be started from a member account; the recorder's service-linked-role path; cost per scan; and where delivery goes (`config/` prefix in lz-logs or a bucket per account).
+- [ ] Add opt-in configuration, the shared construct package, and account prerequisites: trusted access for `config-multiaccountsetup.amazonaws.com`, and in each enabled account a recorder (`INCLUSION_BY_RESOURCE_TYPES` for the four AgentCore types, DAILY, no `AWS::Lambda::Function`), delivery channel, and `lz-config-evaluator` role.
+- [ ] Add the organization Config rules from the management account and `npm run scan:agentcore`: `lz-admin` assumes `OrganizationAccountAccessRole` in each enabled account, calls `StartConfigRulesEvaluation` on the `OrgConfigRule-*` rules, and prints NON_COMPLIANT resources (no aggregator). Checks: AC-06 Runtime subnet with a route to an internet or NAT gateway; AC-03 tool Lambda behind a gateway target with resource-policy statements or invocable by roles other than the gateway role (administrator and platform roles reported separately); AC-03 Runtime without a gateway-only resource policy; AC-01 `CUSTOM_JWT` gateway without allowed clients or audience; AC-02 Policy in `LOG_ONLY` outside dev. Management deploys need approval.
+- [ ] Add AC-01–AC-11 enforcement/configuration appropriate to P1 and P2: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), `lz-config-*` in the protected role patterns, and construct defaults. Implement only the adapters exercised by the reference applications.
 - [ ] Build P1's Lambda tool and P2's two-user read example together, including application ownership checks.
-- [ ] Exercise proposed SCPs/boundaries against an enabled pilot environment, ordinary team roles, and the controlled deployment path.
+- [ ] Exercise the proposed SCPs/boundaries against an enabled pilot environment, ordinary team roles, and the team pipeline, and run the scan against deliberately non-compliant fixtures.
 
-**Exit:** allowed traffic works; unauthorized calls, changed user context, direct invocations, and unauthorized control changes fail. Teams can still deploy unrelated compliant applications using existing products.
+**Exit:** allowed traffic works; unauthorized calls, changed user context, and direct invocations without a grant fail; control changes covered by an SCP key are denied, and the scan reports each Config check's fixture. Teams can still deploy unrelated compliant applications using existing products.
 
 ### Phase 2 Library release, seeding, and delivery product
 
 - [ ] Package and version the library/starters, add the AgentCore catalog products, and snapshot released templates.
 - [ ] In the same version bump, move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs): the `BuildLogs` log group, deploy projects, trigger rule, and repository become L2s; the raw pipeline `CfnResource` becomes a typed `CfnPipeline` (its conditional stages rule out the L2). Keep logical IDs and retained resources stable, and update team-a's provisioned products.
-- [ ] Add the ZIP packaging/release profile, protected validation, and appropriately scoped authenticated integration tests.
+- [ ] Add the ZIP packaging/release profile, mandatory pipeline validation, and appropriately scoped authenticated integration tests.
 - [ ] Provision the P1/P2 products as a normal Deployer and follow the generated instructions from a fresh repository.
 - [ ] Demonstrate deployment, failed-check blocking, stage approvals, promotion integrity, upgrade instructions, and termination/retention behavior.
 
@@ -312,7 +313,7 @@ Do not substitute snapshots for runtime authorization evidence. Use synthesis te
 | --- | --- |
 | Regression | Existing repository/pipeline v1 behavior and snapshots remain valid; non-enabled accounts/workloads are unaffected. |
 | SCP/configuration | Invalid/missing auth, issuer, engine or production mode is rejected on create and update. Validate the IAM gateway profile without incorrectly requiring JWT fields. Test unsupported target/auth combinations and network settings. |
-| IAM/protected resources | A team principal and arbitrary team CDK cannot replace protected policies, detach controls, modify interceptors, alter role trusts/boundaries, or assume/pass the security release role. The approved deployment and recovery paths still work. |
+| IAM and detective checks | A team principal and arbitrary team CDK cannot alter protected landing-zone roles/boundaries or stop or change the Config recorder and delivery channel. Each Config check reports a deliberately non-compliant fixture and passes a compliant one. The approved deployment and recovery paths still work. |
 | Gateway routing | Allowed calls succeed; direct Runtime/tool invocation and unauthorized calls fail. Verify every advertised auth/protocol profile. |
 | User authorization | A and B get their own records. Forged security context, another record owner, wrong audience, expired token, and unauthorized tool requests fail. Session ownership is checked independently of a caller-supplied session ID. |
 | MCP methods | Registered tools work; unsupported methods fail as declared. Discovery filtering cannot grant access. Additional capabilities require independent authorization tests. |
@@ -329,7 +330,7 @@ Live tests belong behind explicit commands such as `verify:agentcore:pilot` and 
 
 Every supported pattern release needs a primary owner and an accountable workload owner, a version/compatibility record, a deployment and teardown path, expected costs, configuration/advisory boundaries, and evidence for its advertised controls.
 
-The workload owner remains responsible for business entitlements, data classification, backend authorization, application code, user/session binding, and adoption of required upgrades. The platform owns organizational enforcement, protected security resources, supported constructs, delivery products, and published baseline migrations. Security advisory assesses changes to the architectural assumptions; a baseline patch does not waive review for new data flows or control changes.
+The workload owner remains responsible for business entitlements, data classification, backend authorization, application code, user/session binding, and adoption of required upgrades. The platform owns organizational enforcement (SCPs and the Config rules), supported constructs, delivery products, any Service Catalog-only resources, and published baseline migrations. Security advisory assesses changes to the architectural assumptions; a baseline patch does not waive review for new data flows or control changes.
 
 Define operational access and runbooks for configuration tampering, anomalous denies/usage, credential compromise, runaway execution, incident correlation, deletion, rollback, and dependency updates. Logs and Registry records are evidence/inventory tools, not substitutes for invocation authorization. Evaluations can detect behavior regressions but do not establish an authorization boundary.
 

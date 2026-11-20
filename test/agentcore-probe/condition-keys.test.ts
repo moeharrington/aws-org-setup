@@ -5,11 +5,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { AccessAnalyzerClient, paginateValidatePolicy, type ValidatePolicyFinding } from '@aws-sdk/client-accessanalyzer';
 import {
   BedrockAgentCoreControlClient,
+  CreateAgentRuntimeCommand,
   CreateGatewayCommand,
   DeleteGatewayCommand,
   GetGatewayCommand,
+  UpdateAgentRuntimeCommand,
   UpdateGatewayCommand,
   type CreateGatewayRequest,
+  type NetworkConfiguration,
 } from '@aws-sdk/client-bedrock-agentcore-control';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { IAMClient, SimulateCustomPolicyCommand, type ContextEntry } from '@aws-sdk/client-iam';
@@ -17,17 +20,20 @@ import { OrganizationsClient, paginateListAccounts } from '@aws-sdk/client-organ
 import { landingZoneConfig as config } from '../../config/landing-zone';
 import { ORGANIZATION_ACCESS_ROLE_NAME } from '../../lib/accounts-stack';
 import { assumeRole, type Credentials } from '../integration/helpers';
-import { PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements } from './gateway-guardrails';
+import { PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements, runtimeNetworkStatements } from './gateway-guardrails';
 
 // Phase 0a.4 condition-key pilot: the draft lz-agentcore-guardrails statements are an identity policy on PilotCaller
 // (agentcore-probe stack, team-a-dev). Live calls show which keys the service populates; simulations show which
-// statement denies each case. Created gateways are deleted afterwards.
+// statement denies each case. Created gateways are deleted afterwards; PilotCaller has no runtime or policy grants.
 
 const region = config.homeRegion;
 const UNAPPROVED_DISCOVERY_URL = 'https://accounts.google.com/.well-known/openid-configuration';
 // Offline only; the live PilotCaller policy approves the probe user pool (output UserPoolDiscoveryUrl).
 const APPROVED_DISCOVERY_URL = `https://cognito-idp.${region}.amazonaws.com/${region}_example/.well-known/openid-configuration`;
 const ALLOW_ALL = { Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] };
+const SCP_MAX_CHARS = 5120;
+const OTHER_SUBNET = 'subnet-0123456789abcdef0';
+const OTHER_SECURITY_GROUP = 'sg-0123456789abcdef0';
 
 type Gateway = Omit<CreateGatewayRequest, 'name' | 'roleArn'>;
 type Failure = { name: string; message: string } | undefined;
@@ -72,6 +78,11 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
   const assertExplicitDeny = (result: Failure) => {
     assert.equal(result?.name, 'AccessDeniedException', JSON.stringify(result));
     assert.match(result!.message, /explicit deny in an identity-based policy/);
+  };
+  // Not matched by a deny, and refused only because PilotCaller has no grant for the action.
+  const assertNoGrant = (result: Failure) => {
+    assert.equal(result?.name, 'AccessDeniedException', JSON.stringify(result));
+    assert.doesNotMatch(result!.message, /explicit deny/);
   };
 
   before(async () => {
@@ -148,6 +159,52 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
     });
   });
 
+  const artifact = () => ({
+    containerConfiguration: { containerUri: `${outputs.RuntimeRoleArn.split(':')[4]}.dkr.ecr.${region}.amazonaws.com/agentcore-probe-pilot:none` },
+  });
+  const vpcNetwork = (subnets: string[], securityGroups: string[]): NetworkConfiguration => ({
+    networkMode: 'VPC',
+    networkModeConfig: { subnets, securityGroups },
+  });
+
+  describe('live runtime network (AC-06)', () => {
+    const createRuntime = (networkConfiguration?: NetworkConfiguration) =>
+      failure(() =>
+        pilot.send(
+          new CreateAgentRuntimeCommand({
+            agentRuntimeName: 'agentcore_probe_pilot_denied',
+            agentRuntimeArtifact: artifact(),
+            roleArn: outputs.RuntimeRoleArn,
+            networkConfiguration,
+          }),
+        ),
+      );
+
+    test('denied: PUBLIC network mode', async () => {
+      assertExplicitDeny(await createRuntime({ networkMode: 'PUBLIC' }));
+    });
+    test('denied: no network configuration', async () => {
+      assertExplicitDeny(await createRuntime());
+    });
+    test('not denied: VPC mode on any subnet and security group (AWS Config checks which)', async () => {
+      assertNoGrant(await createRuntime(vpcNetwork([OTHER_SUBNET], [OTHER_SECURITY_GROUP])));
+    });
+    test('denied: UpdateAgentRuntime to PUBLIC, before the runtime ID is looked up', async () => {
+      assertExplicitDeny(
+        await failure(() =>
+          pilot.send(
+            new UpdateAgentRuntimeCommand({
+              agentRuntimeId: 'agentcore_probe_none-0000000000',
+              agentRuntimeArtifact: artifact(),
+              roleArn: outputs.RuntimeRoleArn,
+              networkConfiguration: { networkMode: 'PUBLIC' },
+            }),
+          ),
+        ),
+      );
+    });
+  });
+
   describe('as an SCP (offline)', () => {
     const iam = new IAMClient({ region, retryMode: 'adaptive', maxAttempts: 10 });
     const engineArn = `arn:aws:bedrock-agentcore:${region}:111122223333:policy-engine/x`;
@@ -197,12 +254,13 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
       { name: 'platform principal without a policy engine', keys: {}, principal: platformRole, deniedBy: [] },
     ];
 
-    test('the draft is a valid SCP', async () => {
+    test('the drafts are a valid SCP within the size limit', async () => {
       const findings: ValidatePolicyFinding[] = [];
       const policyDocument = JSON.stringify({
         Version: '2012-10-17',
-        Statement: gatewayGuardrailStatements(['ENFORCE'], [APPROVED_DISCOVERY_URL]),
+        Statement: [...gatewayGuardrailStatements(['ENFORCE'], [APPROVED_DISCOVERY_URL]), ...runtimeNetworkStatements()],
       });
+      assert.ok(policyDocument.length <= SCP_MAX_CHARS, `${policyDocument.length} characters`);
       for await (const page of paginateValidatePolicy(
         { client: new AccessAnalyzerClient({ region }) },
         { policyDocument, policyType: 'SERVICE_CONTROL_POLICY' },
