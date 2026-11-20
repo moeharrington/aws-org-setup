@@ -436,14 +436,26 @@ describe('lz-identity-center-access', () => {
     for (const a of devPowerUser) assert.match(a.TargetId['Fn::GetStackOutput'].OutputName, /Account[a-z]+dev/);
   });
 
-  test('users are looked up by Asgardeo username, read-only', () => {
-    const lookups = Object.values(template.findResources('Custom::AWS')).map((r) => r.Properties);
+  test('defines each user in the identity store, retained if removed from config', () => {
+    const users = Object.values(template.findResources('AWS::IdentityStore::User'));
+    assert.equal(users.length, landingZoneConfig.identityCenter.users.length);
+    for (const user of users) {
+      const expected = landingZoneConfig.identityCenter.users.find((u) => u.userName === user.Properties.UserName)!;
+      assert.equal(user.DeletionPolicy, 'Retain');
+      assert.equal(user.Properties.IdentityStoreId, landingZoneConfig.identityCenter.identityStoreId);
+      assert.deepEqual(user.Properties.Emails, [{ Value: expected.email, Primary: true }]);
+    }
+  });
+
+  test('assignments take user ids from a read-only lookup that runs after the user exists', () => {
+    const lookups = Object.values(template.findResources('Custom::AWS'));
     assert.equal(lookups.length, landingZoneConfig.identityCenter.users.length);
     for (const lookup of lookups) {
-      const call = JSON.parse(lookup.Create);
+      const call = JSON.parse(lookup.Properties.Create);
       assert.equal(call.action, 'getUserId');
       assert.equal(call.parameters.IdentityStoreId, landingZoneConfig.identityCenter.identityStoreId);
-      assert.equal(lookup.Delete, undefined);
+      assert.equal(lookup.Properties.Delete, undefined);
+      assert.ok(lookup.DependsOn.some((id: string) => id.startsWith('IdentityStoreUser')), JSON.stringify(lookup.DependsOn));
     }
     const policies = Object.values(template.findResources('AWS::IAM::Policy'));
     const actions = policies.flatMap((p) => p.Properties.PolicyDocument.Statement.flatMap((s: { Action: string | string[] }) => s.Action));
@@ -935,7 +947,10 @@ describe('lz-service-control-policies', () => {
 describe('accountAssignments validation', () => {
   const withAccess = (access: Record<string, any>) => ({
     ...landingZoneConfig,
-    identityCenter: { ...landingZoneConfig.identityCenter, users: [{ userName: 'u', access }] },
+    identityCenter: {
+      ...landingZoneConfig.identityCenter,
+      users: [{ userName: 'u', displayName: 'u', givenName: 'u', familyName: 'u', email: 'u@example.com', access }],
+    },
   });
 
   test('rejects PlatformAdmin in a member account', () => {

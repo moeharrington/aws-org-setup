@@ -1,7 +1,7 @@
-# AgentCore Phase 0a evidence (team-a-dev, us-east-1)
+# AgentCore Phase 0 evidence (team-a-dev, us-east-1)
 
-Results of the IAM-only feasibility probes for [agentcore-enablement-plan-sandbox.md](../../agentcore-enablement-plan-sandbox.md),
-recorded 2026-11-17/18. Identity probes with Asgardeo (Phase 0b) are not covered here.
+Results of the feasibility probes for [agentcore-enablement-plan-sandbox.md](../../agentcore-enablement-plan-sandbox.md):
+IAM-only (Phase 0a) recorded 2026-11-17/18, Cognito identity (Phase 0b) recorded 2026-11-20.
 
 ## Baseline
 
@@ -22,10 +22,11 @@ recorded 2026-11-17/18. Identity probes with Asgardeo (Phase 0b) are not covered
 | `npm run verify:agentcore:probe` | [probe.test.ts](../../test/agentcore-probe/probe.test.ts) | 14/14 |
 | `npm run verify:agentcore:pilot` | [condition-keys.test.ts](../../test/agentcore-probe/condition-keys.test.ts) | 21/21 |
 | `npm run verify:agentcore:guardrails` | [guardrails.test.ts](../../test/agentcore-probe/guardrails.test.ts) | 12/12 |
+| `npm run verify:agentcore:identity` | [identity.test.ts](../../test/agentcore-probe/identity.test.ts) | 14/14 |
 
-All three need the probe stack ([app.ts](../../test/agentcore-probe/app.ts)) and `lz-admin` SSO credentials. The
+All four need the probe stack ([app.ts](../../test/agentcore-probe/app.ts)) and `lz-admin` SSO credentials. The
 guardrail and pilot tests create temporary resources (`guardrail_probe_*` policies, `agentcore-pilot-*` gateways) and
-delete them. None are part of `verify:all`.
+delete them; the identity test creates and deletes synthetic Cognito users. None are part of `verify:all`.
 
 Topology: HTTP ingress gateway (AWS_IAM, policy engine ENFORCE) -> Runtime (VPC mode, isolated subnet, 1 AZ) -> MCP
 tools gateway (AWS_IAM, policy engine ENFORCE) -> Lambda (`get_inventory`, `delete_item`).
@@ -79,6 +80,24 @@ identity policy on a pilot role and offline with `SimulateCustomPolicy`.
 | Enforcement | A forbid blocks the request (403 / `-32002`, backend not called). `suppressOutput` withholds the whole response (403); it does not redact. |
 | Streaming with an output guardrail | The stream is buffered and replaced by one 403 at the end; SSE events without the path fail closed. Do not advertise streaming for agents with output guardrails. |
 | Propagation | Enforced 0.5-3 s after a policy becomes `ACTIVE`; traffic clean about 0.6-3 s after deletion. |
+
+### User identity (Phase 0b)
+
+Topology: Cognito user pool (Essentials, no hosted domain) with resource servers `agentcore-probe-agents` and
+`agentcore-probe-tools`. Users sign in with the user client and call the users gateway (JWT: user client, agents
+scope). Its REQUEST interceptor exchanges the token for a tools-audience one and passes it to the Runtime in a header.
+The agent forwards it to the user-tools gateway (JWT: tools audience, exchange client, tools scope) -> records Lambda.
+
+| Question | Result |
+| --- | --- |
+| Scopes at sign-in | Password sign-in tokens carry only `aws.cognito.signin.user.admin`. A pre-token-generation V2 trigger adds the resource-server scopes for members of `probe-users`; non-members get none. |
+| User-client access token | No `aud` claim; the gateway's `allowedClients` matches `client_id` instead. Claims: `acr amr auth_time client_id cognito:groups event_id exp iat iss jti origin_jti scope sub token_use username`. |
+| Token exchange (`GetDerivedToken`) | Same `sub`; `aud` is the requested resource server, `client_id` the exchange client, `scope` narrowed to the requested one. No `act` claim. Requesting a scope the subject token lacks fails (`InvalidParameterException`). |
+| What gates exchange | Only the exchange client's secret. IAM is not checked: a role without any `cognito-idp` permission exchanges with the secret; signed or unsigned calls without it fail (`NotAuthorizedException`). A client without `ALLOW_TOKEN_EXCHANGE_IMPERSONATION` cannot exchange. The probe keeps the secret in Secrets Manager, readable only by the interceptor. |
+| CDK | L2 `UserPool`/`UserPoolClient`; the L2 `AuthFlow` has no token-exchange flow, so `explicitAuthFlows` is set on the `CfnUserPoolClient` (cfn-lint W3030 is a stale-schema warning). `GatewayAuthorizer.usingCognito`. The Lambda runtime SDK lacks `GetDerivedToken`; the interceptor bundles the SDK. |
+| Gateway rejections | Missing token 401. Altered, unscoped, ID, wrong-audience and expired tokens: 403 `insufficient_scope`. SigV4 at a JWT gateway: 401. |
+| REQUEST interceptor on an HTTP gateway | Creating a Cedar policy lists the dynamic Runtime target's tools over MCP through the interceptor (`event.mcp`, not `event.http`). The interceptor must pass `initialize`/`tools/list` through, or policy creation fails. |
+| Isolation | Each user gets only their own records. Client-supplied user-token and user headers are overridden; tool arguments and prompts naming another user return only the caller's records. The agent receives the exchanged-token header, not the caller's bearer token. |
 
 ## Pricing (us-east-1, AWS Price List API, 2026-11-18)
 

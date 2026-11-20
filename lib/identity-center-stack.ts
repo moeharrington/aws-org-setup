@@ -1,4 +1,5 @@
 import { RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import { CfnUser } from 'aws-cdk-lib/aws-identitystore';
 import { LogGroup, RetentionDays } from 'aws-cdk-lib/aws-logs';
 import { CfnAssignment, CfnPermissionSet } from 'aws-cdk-lib/aws-sso';
 import { AwsCustomResource, AwsCustomResourcePolicy, PhysicalResourceId } from 'aws-cdk-lib/custom-resources';
@@ -229,7 +230,7 @@ export interface IdentityCenterAccessStackProps extends StackProps {
   readonly accountIds: ReadonlyMap<string, string>;
 }
 
-/** Per-user, per-account assignments. Users are provisioned by Asgardeo and looked up by username. */
+/** Users in the Identity Center directory and their per-account assignments. */
 export class IdentityCenterAccessStack extends Stack {
   constructor(scope: Construct, id: string, props: IdentityCenterAccessStackProps) {
     super(scope, id, props);
@@ -243,6 +244,16 @@ export class IdentityCenterAccessStack extends Stack {
 
     const userIds = new Map<string, string>();
     for (const user of config.identityCenter.users) {
+      // No L2 for Identity Store users.
+      const identityStoreUser = new CfnUser(this, `IdentityStoreUser-${user.userName}`, {
+        identityStoreId,
+        userName: user.userName,
+        displayName: user.displayName,
+        name: { givenName: user.givenName, familyName: user.familyName },
+        emails: [{ value: user.email, primary: true }],
+      });
+      identityStoreUser.applyRemovalPolicy(RemovalPolicy.RETAIN);
+      // Pointing PrincipalId at attrUserId instead replaces every assignment, even though the id is the same.
       const lookup = new AwsCustomResource(this, `User-${user.userName}`, {
         onUpdate: {
           service: 'IdentityStore',
@@ -256,6 +267,7 @@ export class IdentityCenterAccessStack extends Stack {
         policy: AwsCustomResourcePolicy.fromSdkCalls({ resources: AwsCustomResourcePolicy.ANY_RESOURCE }),
         logGroup,
       });
+      lookup.node.addDependency(identityStoreUser);
       userIds.set(user.userName, lookup.getResponseField('UserId'));
     }
 

@@ -1,18 +1,23 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { App, CfnOutput, DockerImage, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { App, CfnOutput, DockerImage, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
+import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Code, Function, Runtime as LambdaRuntime } from 'aws-cdk-lib/aws-lambda';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements } from './gateway-guardrails';
+import { AGENTS_API, TOOLS_API, USERS_GROUP, USER_HEADER, USER_TOKEN_HEADER } from './identity';
 
-// Phase 0a AgentCore feasibility probe for team-a-dev (see agentcore-enablement-plan-sandbox.md).
+// Phase 0a/0b AgentCore feasibility probe for team-a-dev (see agentcore-enablement-plan-sandbox.md).
 const MODEL_ID = 'us.amazon.nova-lite-v1:0';
 const TOOL_TARGET = 'inventory';
 const AGENT_TARGET = 'agent';
+const RECORDS_TARGET = 'records';
 // Guardrails in Policy call Bedrock with the gateway role; the action has no resource type.
 const guardrailChecks = new iam.PolicyStatement({ actions: ['bedrock:InvokeGuardrailChecks'], resources: ['*'] });
 
@@ -33,11 +38,13 @@ vpc.addInterfaceEndpoint('Logs', { service: ec2.InterfaceVpcEndpointAwsService.C
 vpc.addInterfaceEndpoint('BedrockRuntime', { service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME });
 vpc.addInterfaceEndpoint('AgentCoreGateway', { service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_AGENTCORE_GATEWAY });
 
+const functionLogs = (id: string) =>
+  new logs.LogGroup(stack, `${id}Logs`, { retention: logs.RetentionDays.ONE_DAY, removalPolicy: RemovalPolicy.DESTROY });
 const toolFunction = new Function(stack, 'Tool', {
   runtime: LambdaRuntime.NODEJS_22_X,
   handler: 'index.handler',
   code: Code.fromAsset(join(__dirname, 'handler')),
-  logGroup: new logs.LogGroup(stack, 'ToolLogs', { retention: logs.RetentionDays.ONE_DAY, removalPolicy: RemovalPolicy.DESTROY }),
+  logGroup: functionLogs('Tool'),
 });
 
 const policyEngine = new agentcore.PolicyEngine(stack, 'PolicyEngine', { policyEngineName: 'agentcore_probe' });
@@ -64,6 +71,104 @@ const toolsTarget = toolsGateway.addLambdaTarget('InventoryTarget', {
   ),
 });
 
+// 0b: probe users sign in to a Cognito user pool. Each gateway accepts only its own audience and client.
+const userPool = new cognito.UserPool(stack, 'UserPool', {
+  userPoolName: 'agentcore-probe',
+  featurePlan: cognito.FeaturePlan.ESSENTIALS,
+  selfSignUpEnabled: false,
+  signInAliases: { username: true },
+  accountRecovery: cognito.AccountRecovery.NONE,
+  removalPolicy: RemovalPolicy.DESTROY,
+});
+const discoveryUrl = `https://cognito-idp.${region}.amazonaws.com/${userPool.userPoolId}/.well-known/openid-configuration`;
+const apiScope = (id: string, api: typeof AGENTS_API) => {
+  const scope = new cognito.ResourceServerScope({ scopeName: api.scope.split('/')[1], scopeDescription: api.scope });
+  const server = userPool.addResourceServer(id, { identifier: api.identifier, scopes: [scope] });
+  return cognito.OAuthScope.resourceServer(server, scope);
+};
+const agentsScope = apiScope('AgentsApi', AGENTS_API);
+const toolsScope = apiScope('ToolsApi', TOOLS_API);
+new cognito.UserPoolGroup(stack, 'UsersGroup', { userPool, groupName: USERS_GROUP });
+const preTokenGeneration = new Function(stack, 'PreTokenGeneration', {
+  runtime: LambdaRuntime.NODEJS_22_X,
+  handler: 'index.handler',
+  code: Code.fromAsset(join(__dirname, 'pre-token')),
+  environment: { USERS_GROUP, SCOPES: `${AGENTS_API.scope} ${TOOLS_API.scope}` },
+  logGroup: functionLogs('PreTokenGeneration'),
+});
+userPool.addTrigger(cognito.UserPoolOperation.PRE_TOKEN_GENERATION_CONFIG, preTokenGeneration, cognito.LambdaVersion.V2_0);
+// There is no domain, so the code grant is unusable; it is there so the clients may carry the resource-server scopes.
+const oAuth = (scopes: cognito.OAuthScope[]) => ({
+  flows: { authorizationCodeGrant: true },
+  callbackUrls: ['https://localhost/callback'],
+  scopes,
+});
+const userClient = userPool.addClient('UserClient', {
+  userPoolClientName: 'agentcore-probe-users',
+  authFlows: { userPassword: true },
+  oAuth: oAuth([agentsScope, toolsScope]),
+  accessTokenValidity: Duration.minutes(5),
+  idTokenValidity: Duration.minutes(5),
+});
+// GetDerivedToken doesn't check IAM, so this client's secret is what limits exchanges to the users-gateway interceptor.
+const exchangeClient = userPool.addClient('ExchangeClient', {
+  userPoolClientName: 'agentcore-probe-exchange',
+  generateSecret: true,
+  oAuth: oAuth([toolsScope]),
+  accessTokenValidity: Duration.minutes(5),
+  idTokenValidity: Duration.minutes(5),
+});
+// The L2 AuthFlow has no token-exchange flow.
+(exchangeClient.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = ['ALLOW_TOKEN_EXCHANGE_IMPERSONATION'];
+
+const interceptor = (id: string, handler: string, environment: Record<string, string>) =>
+  new NodejsFunction(stack, id, {
+    runtime: LambdaRuntime.NODEJS_22_X,
+    entry: join(__dirname, 'interceptors', 'index.mjs'),
+    handler,
+    environment,
+    timeout: Duration.seconds(10),
+    // GetDerivedToken is newer than the SDK in the Lambda runtime.
+    bundling: { bundleAwsSDK: true },
+    logGroup: functionLogs(id),
+  });
+
+// User-owned records behind a gateway that accepts only tools-audience tokens issued to the exchange client.
+const userContextInterceptor = interceptor('UserContextInterceptor', 'userContext', { USER_HEADER });
+const userToolsGateway = new agentcore.Gateway(stack, 'UserToolsGateway', {
+  gatewayName: 'agentcore-probe-user-tools',
+  authorizerConfiguration: agentcore.GatewayAuthorizer.usingCognito({
+    userPool,
+    allowedAudiences: [TOOLS_API.identifier],
+    allowedClients: [exchangeClient],
+    allowedScopes: [TOOLS_API.scope],
+  }),
+  exceptionLevel: agentcore.GatewayExceptionLevel.DEBUG,
+  policyEngineConfiguration: { policyEngine, mode: agentcore.PolicyEngineMode.ENFORCE },
+  interceptorConfigurations: [agentcore.LambdaInterceptor.forRequest(userContextInterceptor, { passRequestHeaders: true })],
+});
+const recordsFunction = new Function(stack, 'RecordsTool', {
+  runtime: LambdaRuntime.NODEJS_22_X,
+  handler: 'index.handler',
+  code: Code.fromAsset(join(__dirname, 'records')),
+  environment: { USER_HEADER },
+  logGroup: functionLogs('RecordsTool'),
+});
+const recordsTarget = userToolsGateway.addLambdaTarget('RecordsTarget', {
+  gatewayTargetName: RECORDS_TARGET,
+  lambdaFunction: recordsFunction,
+  toolSchema: agentcore.ToolSchema.fromInline([{
+    name: 'get_my_records',
+    description: "List the signed-in user's records.",
+    inputSchema: {
+      type: agentcore.SchemaDefinitionType.OBJECT,
+      properties: { limit: { type: agentcore.SchemaDefinitionType.INTEGER, description: 'Maximum number of records' } },
+    },
+  }]),
+});
+// The L2 only takes a metadata configuration for API Gateway targets.
+(recordsTarget.node.defaultChild as agentcore.CfnGatewayTarget).metadataConfiguration = { allowedRequestHeaders: [USER_HEADER] };
+
 const pythonBundle = (outputDir: string): boolean => {
   const agentDir = join(__dirname, 'agent');
   const pip = spawnSync('python3', [
@@ -88,7 +193,13 @@ const runtime = new agentcore.Runtime(stack, 'Agent', {
     vpc,
     vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
   }),
-  environmentVariables: { TOOLS_GATEWAY_URL: toolsGateway.gatewayUrl!, MODEL_ID },
+  environmentVariables: {
+    TOOLS_GATEWAY_URL: toolsGateway.gatewayUrl!,
+    USER_TOOLS_GATEWAY_URL: userToolsGateway.gatewayUrl!,
+    USER_TOKEN_HEADER,
+    MODEL_ID,
+  },
+  requestHeaderConfiguration: { allowlistedHeaders: [USER_TOKEN_HEADER] },
 });
 runtime.addToRolePolicy(new iam.PolicyStatement({
   actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
@@ -120,6 +231,21 @@ const inventoryReaders = policyEngine.addPolicy('InventoryReaders', {
 });
 inventoryReaders.node.addDependency(toolsTarget);
 toolsGateway.role.addToPrincipalPolicy(guardrailChecks);
+userToolsGateway.role.addToPrincipalPolicy(guardrailChecks);
+
+// A JWT caller is an OAuthUser whose id is the token subject; every claim is a string tag.
+const recordReaders = policyEngine.addPolicy('RecordReaders', {
+  policyName: 'record_readers',
+  description: 'Users whose tools token carries the records.read scope may list their own records.',
+  statement: agentcore.PolicyStatement.fromCedar(`permit(
+  principal is AgentCore::OAuthUser,
+  action == AgentCore::Action::"${RECORDS_TARGET}___get_my_records",
+  resource == AgentCore::Gateway::"${userToolsGateway.gatewayArn}"
+) when {
+  principal.hasTag("scope") && principal.getTag("scope") like "*${TOOLS_API.scope}*"
+};`),
+});
+recordReaders.node.addDependency(recordsTarget);
 
 const inventoryGuardrailStatement = `forbid(
   principal,
@@ -174,8 +300,60 @@ const ingressCallers = ingressEngine.addPolicy('IngressCallers', {
 });
 ingressCallers.node.addDependency(agentTarget);
 
-// Only the ingress gateway may invoke the Runtime, even for callers whose identity policy allows it.
+// Users call the agent with a user-client token. The interceptor exchanges it for a tools-audience one that the agent
+// forwards to the user-tools gateway. User-client access tokens have no aud claim, so the client id stands in for it.
+const exchangeSecret = new secretsmanager.Secret(stack, 'ExchangeClientSecret', {
+  description: 'Client secret of the agentcore-probe-exchange user pool client.',
+  secretStringValue: exchangeClient.userPoolClientSecret,
+  removalPolicy: RemovalPolicy.DESTROY,
+});
+const tokenExchangeInterceptor = interceptor('TokenExchangeInterceptor', 'exchange', {
+  EXCHANGE_CLIENT_ID: exchangeClient.userPoolClientId,
+  EXCHANGE_SECRET_ARN: exchangeSecret.secretArn,
+  AUDIENCE: TOOLS_API.identifier,
+  SCOPE: TOOLS_API.scope,
+  USER_TOKEN_HEADER,
+});
+exchangeSecret.grantRead(tokenExchangeInterceptor);
+const usersGateway = new agentcore.Gateway(stack, 'UsersGateway', {
+  gatewayName: 'agentcore-probe-users',
+  authorizerConfiguration: agentcore.GatewayAuthorizer.usingCognito({
+    userPool,
+    allowedClients: [userClient],
+    allowedScopes: [AGENTS_API.scope],
+  }),
+  exceptionLevel: agentcore.GatewayExceptionLevel.DEBUG,
+  policyEngineConfiguration: { policyEngine: ingressEngine, mode: agentcore.PolicyEngineMode.ENFORCE },
+  interceptorConfigurations: [agentcore.LambdaInterceptor.forRequest(tokenExchangeInterceptor, { passRequestHeaders: true })],
+});
+const usersGatewayResource = usersGateway.node.defaultChild as agentcore.CfnGateway;
+usersGatewayResource.protocolType = undefined;
+usersGatewayResource.protocolConfiguration = undefined;
+usersGateway.role.addToPrincipalPolicy(guardrailChecks);
+runtime.grantInvokeRuntime(usersGateway.role);
+const userAgentTarget = new agentcore.CfnGatewayTarget(stack, 'UserAgentTarget', {
+  gatewayIdentifier: usersGateway.gatewayId,
+  name: AGENT_TARGET,
+  targetConfiguration: { http: { agentcoreRuntime: { arn: runtime.agentRuntimeArn, qualifier: 'DEFAULT' } } },
+  credentialProviderConfigurations: [{ credentialProviderType: 'GATEWAY_IAM_ROLE' }],
+  metadataConfiguration: { allowedRequestHeaders: [USER_TOKEN_HEADER] },
+});
+const userCallers = ingressEngine.addPolicy('UserCallers', {
+  policyName: 'user_callers',
+  description: 'Users with the agents invoke scope may invoke the agent through the users gateway.',
+  statement: agentcore.PolicyStatement.fromCedar(`permit(
+  principal is AgentCore::OAuthUser,
+  action == AgentCore::Action::"${AGENT_TARGET}___POST:/invocations",
+  resource == AgentCore::Gateway::"${usersGateway.gatewayArn}"
+) when {
+  principal.hasTag("scope") && principal.getTag("scope") like "*${AGENTS_API.scope}*"
+};`),
+});
+userCallers.node.addDependency(userAgentTarget);
+
+// Only the two front-door gateways may invoke the Runtime, even for callers whose identity policy allows it.
 // L1: the Runtime L2 has no resource policy API.
+const runtimeCallers = [ingressGateway.role.roleArn, usersGateway.role.roleArn];
 new agentcore.CfnResourcePolicy(stack, 'AgentResourcePolicy', {
   resourceArn: runtime.agentRuntimeArn,
   policy: stack.toJsonString({
@@ -184,7 +362,7 @@ new agentcore.CfnResourcePolicy(stack, 'AgentResourcePolicy', {
       {
         Sid: 'AllowIngressGateway',
         Effect: 'Allow',
-        Principal: { AWS: ingressGateway.role.roleArn },
+        Principal: { AWS: runtimeCallers },
         Action: 'bedrock-agentcore:InvokeAgentRuntime',
         Resource: runtime.agentRuntimeArn,
       },
@@ -201,13 +379,13 @@ new agentcore.CfnResourcePolicy(stack, 'AgentResourcePolicy', {
           'bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStreamForUser',
         ],
         Resource: runtime.agentRuntimeArn,
-        Condition: { ArnNotEquals: { 'aws:PrincipalArn': ingressGateway.role.roleArn } },
+        Condition: { ArnNotEquals: { 'aws:PrincipalArn': runtimeCallers } },
       },
     ],
   }),
 });
 
-const gatewayLogs = { Tools: toolsGateway, Ingress: ingressGateway };
+const gatewayLogs = { Tools: toolsGateway, Ingress: ingressGateway, Users: usersGateway, UserTools: userToolsGateway };
 for (const [id, gateway] of Object.entries(gatewayLogs)) {
   const logGroup = new logs.LogGroup(stack, `${id}GatewayLogs`, {
     logGroupName: `/aws/vendedlogs/bedrock-agentcore/gateway/APPLICATION_LOGS/agentcore-probe-${id.toLowerCase()}-gateway`,
@@ -258,7 +436,7 @@ pilotCaller.addToPrincipalPolicy(new iam.PolicyStatement({
   ],
   resources: [workloadIdentities, `${workloadIdentities}/workload-identity/${PILOT_GATEWAY_PREFIX}*`],
 }));
-for (const statement of gatewayGuardrailStatements(['ENFORCE'])) {
+for (const statement of gatewayGuardrailStatements(['ENFORCE'], [discoveryUrl])) {
   pilotCaller.addToPrincipalPolicy(iam.PolicyStatement.fromJson(statement));
 }
 
@@ -284,5 +462,12 @@ const outputs: Record<string, string> = {
   PilotCallerRoleArn: pilotCaller.roleArn,
   PilotGatewayRoleArn: pilotGatewayRole.roleArn,
   PilotPolicyEngineArn: pilotEngine.policyEngineArn,
+  UsersGatewayUrl: usersGateway.gatewayUrl!,
+  UserToolsGatewayUrl: userToolsGateway.gatewayUrl!,
+  RecordsTargetName: RECORDS_TARGET,
+  UserPoolId: userPool.userPoolId,
+  UserPoolDiscoveryUrl: discoveryUrl,
+  UserClientId: userClient.userPoolClientId,
+  ExchangeClientId: exchangeClient.userPoolClientId,
 };
 for (const [id, value] of Object.entries(outputs)) new CfnOutput(stack, id, { value });

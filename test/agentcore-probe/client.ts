@@ -44,10 +44,18 @@ export async function signedPost(url: string, body: unknown, credentials: Creden
     body: JSON.stringify(body),
   });
   const { host: _host, ...headers } = signed.headers;
-  const send = () => fetch(url, { method: 'POST', headers, body: signed.body });
-  // The gateway closes idle keep-alive connections; a request on a reused one fails with ECONNRESET before it is sent.
-  return send().catch((e: Error & { cause?: { code?: string } }) => (e.cause?.code === 'ECONNRESET' ? send() : Promise.reject(e)));
+  return retryReset(() => fetch(url, { method: 'POST', headers, body: signed.body }));
 }
+
+export function bearerPost(url: string, body: unknown, token: string | undefined, extraHeaders: Record<string, string> = {}) {
+  const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...extraHeaders };
+  if (token) headers.authorization = `Bearer ${token}`;
+  return retryReset(() => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) }));
+}
+
+// The gateway closes idle keep-alive connections; a request on a reused one fails with ECONNRESET before it is sent.
+const retryReset = (send: () => Promise<globalThis.Response>) =>
+  send().catch((e: Error & { cause?: { code?: string } }) => (e.cause?.code === 'ECONNRESET' ? send() : Promise.reject(e)));
 
 export function parse(contentType: string, text: string) {
   if (contentType.includes('text/event-stream')) {
@@ -67,23 +75,25 @@ export async function read(response: globalThis.Response): Promise<Response> {
   return { status: response.status, contentType, body: parse(contentType, text), text };
 }
 
-/** Minimal MCP-over-HTTP client signing with the given credentials. */
-export async function mcp(url: string, credentials: Credentials) {
+/** Minimal MCP-over-HTTP client authenticating with SigV4 credentials or a bearer token. */
+export async function mcp(url: string, auth: Credentials | string, extraHeaders: Record<string, string> = {}) {
   let sessionId: string | undefined;
   let id = 0;
   const post = async (message: object) => {
-    const response = await signedPost(url, message, credentials, sessionId ? { 'mcp-session-id': sessionId } : {});
+    const headers = { ...extraHeaders, ...(sessionId ? { 'mcp-session-id': sessionId } : {}) };
+    const response = await (typeof auth === 'string' ? bearerPost(url, message, auth, headers) : signedPost(url, message, auth, headers));
     sessionId = response.headers.get('mcp-session-id') ?? sessionId;
     return read(response);
   };
   const call = (method: string, params: object) => post({ jsonrpc: '2.0', id: ++id, method, params });
-  await call('initialize', {
+  const initialized = await call('initialize', {
     protocolVersion: '2025-03-26',
     capabilities: {},
     clientInfo: { name: 'agentcore-probe-test', version: '1' },
   });
   await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
   return {
+    initialized,
     listTools: () => call('tools/list', {}),
     callTool: (name: string, args: object) => call('tools/call', { name, arguments: args }),
   };

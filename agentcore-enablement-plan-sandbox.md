@@ -37,7 +37,7 @@ Library upgrades and pattern changes require developer effort. New components, d
 - Mandatory token exchange on every hop, a mandatory A2A mesh, or a new multi-agent orchestration framework.
 - Automatic approval of architecture changes or automatic rewriting of seeded repositories.
 - Enabling every optional AgentCore feature in every workload. Browser, Code Interpreter, Memory, external SaaS, and sensitive writes require declared use and appropriate permissions.
-- Unrelated landing-zone cleanup, new management/security accounts, or changes to the existing workforce SAML/SCIM integration.
+- Unrelated landing-zone cleanup or new management/security accounts.
 
 ## 2. Repository facts that shape the work
 
@@ -54,7 +54,7 @@ Library upgrades and pattern changes require developer effort. New components, d
 | Existing deployment stages promote the same source commit. | This does not establish that separately rebuilt application artifacts are identical. Record and promote immutable application artifacts. |
 | The tooling pipeline artifact bucket expires objects after seven days; the reviewed app has no workload VPC stack. | Give released seed/library/application artifacts an explicit retention location and provide or import real approved network resources. Do not hide either prerequisite behind placeholder bucket/subnet IDs. |
 | [`lib/security-baseline-stack.ts`](../lib/security-baseline-stack.ts) records CloudTrail management events. | Configure AgentCore invocation/policy telemetry explicitly; the existing trail is not a complete tool-call audit. Existing short PoC retention needs a separate production decision. |
-| [`docs/asgardeo-setup.md`](asgardeo-setup.md) covers Asgardeo workforce federation into Identity Center. | AgentCore OAuth/OIDC application registration is a separate integration. Existing SAML sign-in does not establish agent OBO or RAR support. |
+| [`docs/identity-center-users.md`](identity-center-users.md): workforce users are in the Identity Center directory, defined in config. | Agent end users are a separate Cognito user pool. Workforce sign-in does not establish agent OBO or RAR support. |
 | [`test/unit/service-catalog.test.ts`](../test/unit/service-catalog.test.ts) assumes exactly two products; existing E2E tests exercise real accounts. | Extend assertions deliberately and add isolated AgentCore fixtures. Live tests must be separately invoked and scoped. |
 
 No dependencies were installed and no AWS resources were changed while preparing this plan. Confirm the locked CDK/API versions during implementation; current online documentation can describe properties absent from the lockfile.
@@ -165,11 +165,11 @@ Support both direct library consumption for ordinary permitted infrastructure an
 
 **Identity contract:** preserve authenticated user identity independently of prompt content. The caller supplies no authoritative user or tenant ID in tool arguments. Trusted Gateway context injection can support the first Lambda-backed example when the backend is accessible only through that trusted path. The tool must enforce ownership using that context. An IAM service credential on the last hop authenticates the service; it does not automatically propagate the user's authorization.
 
-Register an Asgardeo OAuth application separately from workforce federation. Validate issuer, audiences, clients/scopes, token expiry, and key rotation. For the two-gateway flow, explicitly prove the accepted audience and forwarding/exchange contract at each boundary; do not solve an audience mismatch by turning off validation or accepting every audience.
+Use a Cognito user pool, separate from workforce sign-in, with one resource server per gateway audience. Validate issuer, audiences, clients/scopes, token expiry, and key rotation. For the two-gateway flow, explicitly prove the accepted audience and forwarding/exchange contract at each boundary; do not solve an audience mismatch by turning off validation or accepting every audience.
 
-The known PoC organization is `thebottomline`; its previously inspected discovery URL is `https://api.asgardeo.io/t/thebottomline/oauth2/token/.well-known/openid-configuration`. Recheck that public metadata during Phase 0. Keep this tenant-specific value in the PoC configuration, not in reusable construct defaults. Application/client registration, callback URLs, test users, and any required secret references are additional deployment inputs; never commit their credentials.
+The discovery URL is per pool (`https://cognito-idp.<region>.amazonaws.com/<pool-id>/.well-known/openid-configuration`). Keep approved discovery URLs in configuration, not in reusable construct defaults. Cognito token exchange is gated only by the exchange client's secret, not by IAM, so that secret lives in Secrets Manager readable only by the exchanging component. Never commit credentials.
 
-Native user-delegated downstream OAuth/OBO is an additional tested binding, not a prerequisite for the local trusted-context example. AWS's OBO example uses another IdP [S8]. Prove Asgardeo interoperability before advertising it in a catalog profile. JWT validation/reuse does not require minting a fresh token per tool invocation. Never describe credential reuse as resetting an execution allowance.
+Native user-delegated downstream OAuth/OBO is an additional tested binding, not a prerequisite for the local trusted-context example. AWS's OBO example is [S8]. Prove each delegated binding before advertising it in a catalog profile. JWT validation/reuse does not require minting a fresh token per tool invocation. Never describe credential reuse as resetting an execution allowance.
 
 **Security behavior:** user A can read A's records; A cannot read B's records despite changed prompts, arguments, or client-provided context. Reject expired/wrong-audience tokens and unauthorized tools. Reject direct Runtime/backend access. Bind application sessions to their authenticated user in backend code. Optional Memory uses the same ownership model and has explicit retention.
 
@@ -257,12 +257,12 @@ Keep the existing optional team check stages unchanged for generic workloads. Ag
 - [ ] Confirm `main`, applicable instructions, and the actual dependency lockfile; record differences from the reviewed commit.
 - [ ] Confirm Region availability, relevant quotas, supported Runtime/Guardrail/model versions, and required CloudFormation/CDK properties. Record any API-only gaps with a bounded resolution.
 - [ ] Prove a ZIP-based Python Runtime and Gateway Runtime target using pinned CDK resources. Validate buffered versus streaming requirements; do not promise HTTP response interception for untested streaming paths.
-- [ ] Prove Asgardeo OIDC sign-in and the two-gateway audience contract with two synthetic users. Keep secret bootstrap manual where the provider requires it and document exact inputs.
+- [x] Prove Cognito OIDC sign-in and the two-gateway audience contract with two synthetic users.
 - [ ] Validate the IAM invocation chain for P3 and no-bypass restrictions for the selected Runtime auth profiles.
 - [ ] Map each baseline requirement to a native key, protected resource/release control, or advisory/application responsibility. Live-test new SCP keys with a pilot role before relying on them.
 - [ ] Choose the initial internal network/egress configuration, frontend callback hosting, log retention/encryption, model allowlist, package distribution, and publishing identity. Use the repository's current accounts; do not create new ones as a hidden prerequisite.
 
-**Exit:** a small technical evidence record and runnable probes settle these choices. Unsupported features stay out of advertised profiles. Asgardeo OBO, token-cache behavior, and RAR preservation are not silently marked supported by a successful JWT sign-in.
+**Exit:** a small technical evidence record and runnable probes settle these choices. Unsupported features stay out of advertised profiles. Delegated OBO, token-cache behavior, and RAR preservation are not silently marked supported by a successful JWT sign-in.
 
 ### Phase 1 Shared controls and one working producer/consumer
 
@@ -302,7 +302,7 @@ Keep the existing optional team check stages unchanged for generic workloads. Ag
 
 ### Later work driven by concrete requirements
 
-P4 approvals; Asgardeo OBO/3LO bindings; OpenAPI/remote MCP adapters; cross-account tools; A2A/multi-agent delegation; optional Memory/Browser/Code Interpreter; container packaging; organization-wide Registry discovery; native caller-IAM propagation; inference routing. Each is a versioned extension with its own advisory review and evidence. RAR is a separate specialized authorization investigation.
+P4 approvals; delegated OBO/3LO bindings; OpenAPI/remote MCP adapters; cross-account tools; A2A/multi-agent delegation; optional Memory/Browser/Code Interpreter; container packaging; organization-wide Registry discovery; native caller-IAM propagation; inference routing. Each is a versioned extension with its own advisory review and evidence. RAR is a separate specialized authorization investigation.
 
 ## 10. Tests and evidence required
 
@@ -346,7 +346,7 @@ These sources establish implementation starting points and documented capabiliti
 | S5 | [Policy and Lambda interceptor example](https://aws.amazon.com/blogs/machine-learning/secure-ai-agents-with-policy-and-lambda-interceptors-in-amazon-bedrock-agentcore-gateway/) | Trusted enrichment, deterministic policy, and downstream data enforcement. |
 | S6 | [AWS customer-support shared-tools example](https://aws.amazon.com/blogs/machine-learning/move-your-ai-agents-from-proof-of-concept-to-production-with-amazon-bedrock-agentcore/) | P1 tool publication and P1/P2 integration. |
 | S7 | [AWS lakehouse application](https://github.com/awslabs/agentcore-samples/tree/main/02-use-cases/01-conversational-agents/lakehouse-agent) | User-aware agent/tool/data example. |
-| S8 | [AWS OBO implementation](https://aws.amazon.com/blogs/machine-learning/implement-on-behalf-of-token-exchange-for-multi-tenant-agents-with-amazon-bedrock-agentcore-gateway/) | Optional delegated OAuth binding; not proof of Asgardeo parity. |
+| S8 | [AWS OBO implementation](https://aws.amazon.com/blogs/machine-learning/implement-on-behalf-of-token-exchange-for-multi-tenant-agents-with-amazon-bedrock-agentcore-gateway/) | Optional delegated OAuth binding; not proof of other bindings. |
 | S9 | [AWS incident-response agent](https://github.com/awslabs/agentcore-samples/tree/main/02-use-cases/02-workflow-automation-agents/it-incident-response-agent) | Event processing, Gateway tools, failure handling, and evaluation. |
 | S10 | [Temporal policy examples](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/example-policies-temporal.html) | Approval correlation, sequencing, and session-scoped constraints. |
 | S11 | [Temporal policies](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html) and [session propagation](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-session-based-temporal.html) | Limits relevant to the later approval pattern. |

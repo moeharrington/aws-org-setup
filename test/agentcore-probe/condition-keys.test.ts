@@ -17,7 +17,7 @@ import { OrganizationsClient, paginateListAccounts } from '@aws-sdk/client-organ
 import { landingZoneConfig as config } from '../../config/landing-zone';
 import { ORGANIZATION_ACCESS_ROLE_NAME } from '../../lib/accounts-stack';
 import { assumeRole, type Credentials } from '../integration/helpers';
-import { APPROVED_DISCOVERY_URLS, PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements } from './gateway-guardrails';
+import { PILOT_GATEWAY_PREFIX, gatewayGuardrailStatements } from './gateway-guardrails';
 
 // Phase 0a.4 condition-key pilot: the draft lz-agentcore-guardrails statements are an identity policy on PilotCaller
 // (agentcore-probe stack, team-a-dev). Live calls show which keys the service populates; simulations show which
@@ -25,6 +25,8 @@ import { APPROVED_DISCOVERY_URLS, PILOT_GATEWAY_PREFIX, gatewayGuardrailStatemen
 
 const region = config.homeRegion;
 const UNAPPROVED_DISCOVERY_URL = 'https://accounts.google.com/.well-known/openid-configuration';
+// Offline only; the live PilotCaller policy approves the probe user pool (output UserPoolDiscoveryUrl).
+const APPROVED_DISCOVERY_URL = `https://cognito-idp.${region}.amazonaws.com/${region}_example/.well-known/openid-configuration`;
 const ALLOW_ALL = { Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: '*', Resource: '*' }] };
 
 type Gateway = Omit<CreateGatewayRequest, 'name' | 'roleArn'>;
@@ -110,7 +112,7 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
       assertExplicitDeny(await failure(() => create({ ...iamGateway('ENFORCE'), authorizerType: 'NONE' })));
     });
     test('allowed: JWT authorizer with the approved discovery URL', async () => {
-      assert.equal(await failure(() => create(jwtGateway(APPROVED_DISCOVERY_URLS[0]))), undefined);
+      assert.equal(await failure(() => create(jwtGateway(outputs.UserPoolDiscoveryUrl))), undefined);
     });
     test('denied: JWT authorizer with another discovery URL', async () => {
       assertExplicitDeny(await failure(() => create(jwtGateway(UNAPPROVED_DISCOVERY_URL))));
@@ -179,7 +181,7 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
       { name: 'authorizer key missing', keys: enforce, deniedBy: ['RequireGatewayAuthorizer'] },
       {
         name: 'JWT + approved issuer',
-        keys: { ...enforce, 'bedrock-agentcore:GatewayAuthorizerType': 'CUSTOM_JWT', 'bedrock-agentcore:DiscoveryUrl': APPROVED_DISCOVERY_URLS[0] },
+        keys: { ...enforce, 'bedrock-agentcore:GatewayAuthorizerType': 'CUSTOM_JWT', 'bedrock-agentcore:DiscoveryUrl': APPROVED_DISCOVERY_URL },
         deniedBy: [],
       },
       {
@@ -197,7 +199,10 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
 
     test('the draft is a valid SCP', async () => {
       const findings: ValidatePolicyFinding[] = [];
-      const policyDocument = JSON.stringify({ Version: '2012-10-17', Statement: gatewayGuardrailStatements(['ENFORCE']) });
+      const policyDocument = JSON.stringify({
+        Version: '2012-10-17',
+        Statement: gatewayGuardrailStatements(['ENFORCE'], [APPROVED_DISCOVERY_URL]),
+      });
       for await (const page of paginateValidatePolicy(
         { client: new AccessAnalyzerClient({ region }) },
         { policyDocument, policyType: 'SERVICE_CONTROL_POLICY' },
@@ -218,7 +223,7 @@ describe('AgentCore gateway condition-key pilot (team-a-dev)', () => {
         ];
         for (const action of ['bedrock-agentcore:CreateGateway', 'bedrock-agentcore:UpdateGateway']) {
           const deniedBy: string[] = [];
-          for (const statement of gatewayGuardrailStatements(c.modes ?? ['ENFORCE'])) {
+          for (const statement of gatewayGuardrailStatements(c.modes ?? ['ENFORCE'], [APPROVED_DISCOVERY_URL])) {
             const { EvaluationResults } = await iam.send(
               new SimulateCustomPolicyCommand({
                 PolicyInputList: [JSON.stringify(ALLOW_ALL), JSON.stringify({ Version: '2012-10-17', Statement: [statement] })],

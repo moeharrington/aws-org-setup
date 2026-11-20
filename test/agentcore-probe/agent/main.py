@@ -11,6 +11,8 @@ from botocore.awsrequest import AWSRequest
 
 REGION = os.environ["AWS_REGION"]
 TOOLS_GATEWAY_URL = os.environ["TOOLS_GATEWAY_URL"]
+USER_TOOLS_GATEWAY_URL = os.environ["USER_TOOLS_GATEWAY_URL"]
+USER_TOKEN_HEADER = os.environ["USER_TOKEN_HEADER"].lower()
 MODEL_ID = os.environ["MODEL_ID"]
 
 app = BedrockAgentCoreApp()
@@ -18,10 +20,11 @@ session = boto3.Session(region_name=REGION)
 
 
 class McpClient:
-    """Minimal MCP-over-HTTP client that signs each request with the Runtime role (SigV4)."""
+    """Minimal MCP-over-HTTP client: a bearer token if given, else SigV4 with the Runtime role."""
 
-    def __init__(self, url):
+    def __init__(self, url, token=None):
         self.url = url
+        self.token = token
         self.session_id = None
         self.request_id = 0
         self.call("initialize", {
@@ -41,11 +44,15 @@ class McpClient:
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
-        request = AWSRequest(method="POST", url=self.url, data=data, headers=headers)
-        SigV4Auth(session.get_credentials().get_frozen_credentials(), "bedrock-agentcore", REGION).add_auth(request)
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        else:
+            request = AWSRequest(method="POST", url=self.url, data=data, headers=headers)
+            SigV4Auth(session.get_credentials().get_frozen_credentials(), "bedrock-agentcore", REGION).add_auth(request)
+            headers = dict(request.headers)
         try:
             with urllib.request.urlopen(
-                urllib.request.Request(self.url, data=data, headers=dict(request.headers), method="POST"), timeout=30
+                urllib.request.Request(self.url, data=data, headers=headers, method="POST"), timeout=30
             ) as response:
                 self.session_id = response.headers.get("Mcp-Session-Id") or self.session_id
                 return response.status, _parse(response.headers.get("Content-Type", ""), response.read().decode())
@@ -79,8 +86,7 @@ def egress():
         return {"internet": False, "error": type(error).__name__}
 
 
-def converse(prompt):
-    gateway = McpClient(TOOLS_GATEWAY_URL)
+def converse(prompt, gateway):
     tools = gateway.call("tools/list", {})["response"]["result"]["tools"]
     tool_config = {"tools": [
         {"toolSpec": {"name": t["name"], "description": t.get("description") or t["name"], "inputSchema": {"json": t["inputSchema"]}}}
@@ -110,19 +116,28 @@ def converse(prompt):
 
 
 @app.entrypoint
-def invoke(payload):
+def invoke(payload, context):
+    headers = {name.lower(): value for name, value in (context.request_headers or {}).items()}
+    user_token = headers.get(USER_TOKEN_HEADER)
+
+    # Through the users gateway: the user's tools-audience token. Through the IAM ingress gateway: the Runtime role.
+    def tools():
+        return McpClient(USER_TOOLS_GATEWAY_URL, user_token) if user_token else McpClient(TOOLS_GATEWAY_URL)
+
     mode = payload.get("mode", "prompt")
+    if mode == "headers":
+        return {"headers": sorted(headers), "authorizationScheme": headers.get("authorization", "").split(" ")[0] or None}
     if mode == "list":
-        return McpClient(TOOLS_GATEWAY_URL).call("tools/list", {})
+        return tools().call("tools/list", {})
     if mode == "tool":
-        return McpClient(TOOLS_GATEWAY_URL).call("tools/call", {"name": payload["tool"], "arguments": payload.get("arguments", {})})
+        return tools().call("tools/call", {"name": payload["tool"], "arguments": payload.get("arguments", {})})
     if mode == "stream":
         return stream(int(payload.get("count", 3)))
     if mode == "egress":
         return egress()
     if mode == "echo":
         return {"completion": payload.get("text", "")}
-    return converse(payload["prompt"])
+    return converse(payload["prompt"], tools())
 
 
 if __name__ == "__main__":

@@ -10,8 +10,12 @@ export type PermissionSetName = 'Viewer' | 'Deployer' | 'DevPowerUser' | 'Platfo
 export const MANAGEMENT_ACCOUNT_KEY = 'management';
 
 export interface UserAccess {
-  /** Must exactly match the Asgardeo username (sent as the SAML NameID). */
+  /** Sign-in name in the Identity Center directory. Changing it or `email` replaces the user. */
   readonly userName: string;
+  readonly displayName: string;
+  readonly givenName: string;
+  readonly familyName: string;
+  readonly email: string;
   /** Keyed by member account name, or MANAGEMENT_ACCOUNT_KEY. */
   readonly access: Readonly<Record<string, readonly PermissionSetName[]>>;
 }
@@ -66,6 +70,10 @@ export const landingZoneConfig: LandingZoneConfig = {
     users: [
       {
         userName: 'behbooei@gmail.com',
+        displayName: 'mobehar',
+        givenName: 'Moe',
+        familyName: 'Harrington',
+        email: 'behbooei@gmail.com',
         access: {
           [MANAGEMENT_ACCOUNT_KEY]: ['PlatformAdmin'],
           'team-a-dev': ['Viewer', 'Deployer', 'DevPowerUser'],

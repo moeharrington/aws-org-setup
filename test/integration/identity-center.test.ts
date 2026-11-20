@@ -100,7 +100,7 @@ describe('identity center: user access', () => {
 
   const skipUntilProvisioned = (t: { skip: (message: string) => void }) => {
     if (missingUsers.length === 0) return false;
-    t.skip(`not yet provisioned from Asgardeo: ${missingUsers.join(', ')}`);
+    t.skip(`not yet created: ${missingUsers.join(', ')}`);
     return true;
   };
 
@@ -109,7 +109,6 @@ describe('identity center: user access', () => {
     assert.equal(userIds.size, config.identityCenter.users.length);
   });
 
-  // Asgardeo's SCIM create omits `active`, which leaves the user DISABLED and SAML sign-in fails.
   test('every configured user is enabled (can sign in)', async (t) => {
     if (skipUntilProvisioned(t)) return;
     for (const [userName, UserId] of userIds) {
