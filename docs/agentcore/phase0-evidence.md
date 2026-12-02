@@ -160,7 +160,7 @@ Recorded 2026-11-20 for Phase 1. Platform scope stays minimal until the account 
 | Publishing identity | PlatformAdmin, locally. A dedicated release role and pipeline come with the additional accounts. |
 | Governance model | SCP wherever a native key exists; AWS Config where it doesn't; constructs make the compliant path the default; a resource too critical for teams to create is removed from Deployer and CloudFormation permissions and provided through Service Catalog; the rest is team responsibility. |
 | Service Catalog-only AgentCore resources | None for now. |
-| Detective checks | Organization AWS Config custom Lambda rules deployed from the management account and run on demand by the admin (`lz-admin`, through `OrganizationAccountAccessRole`). Member accounts get a recorder limited to the AgentCore types the rules evaluate, at daily frequency. Built in Phase 1 after a spike on recorder requirements and cost. |
+| Detective checks | Organization AWS Config rules (Guard where the configuration item carries the fields, custom Lambda otherwise) deployed from the management account and run on demand by the admin (`lz-admin`, through `OrganizationAccountAccessRole`). Member accounts get a recorder limited to the AgentCore types the rules evaluate, recording continuously (cheaper per item than daily, and on-demand scans see current state), delivering to the `config/` prefix in lz-logs. See [the spike](#phase-1-aws-config-spike-team-a-dev-2026-12-02). |
 | Runtime network | SCP requires VPC mode; AWS Config checks the subnets and their egress. |
 | Tool Lambdas | The construct grants invoke only to the gateway role; AWS Config flags other invokers; otherwise team responsibility. |
 | Rejected | Tag-based locks (`lz-agentcore-protected`, `lz-agentcore-invoker`) and a platform release path for AgentCore resources, piloted 2026-11-20. |
@@ -181,6 +181,34 @@ Recorded 2026-11-20 for Phase 1. Platform scope stays minimal until the account 
 
 The probe stack's fixed cost is the three interface endpoints (Logs, Bedrock Runtime, AgentCore gateway) in one AZ:
 about $22/month. Everything else is per request.
+
+## Phase 1 AWS Config spike (team-a-dev, 2026-12-02)
+
+`test/config-spike/app.ts`: an account-level recorder for the four AgentCore types, a custom Lambda rule that logs its
+events, two Guard rules (AC-01, AC-02), and an optional management stack with one Guard organization rule
+(`ExcludedAccounts` = every account except team-a-dev).
+
+| Question | Result |
+| --- | --- |
+| Recordable types | Runtime, Gateway, GatewayTarget and Policy are recorded: 15 items (1 Runtime, 5 gateways, 4 targets, 5 policies). Discovery of the existing resources took 20 minutes after the recorder started. `get-discovered-resource-counts` still returned 0 for these types; `list-discovered-resources` and `select-resource-config` list them. |
+| Item IDs | Runtime: runtime ID. Gateway: gateway ID. GatewayTarget: `<gatewayId>\|<targetId>`, `arn` null. Policy: the policy ARN. `relationships` is empty for all four. |
+| Item fields | Runtime: `NetworkConfiguration.NetworkMode` and `NetworkModeConfig.{Subnets,SecurityGroups}`, `RoleArn`, `RequestHeaderConfiguration`; no resource policy. Gateway: `AuthorizerType`, `AuthorizerConfiguration.CustomJWTAuthorizer.{DiscoveryUrl,AllowedAudience,AllowedClients,AllowedScopes}`, `PolicyEngineConfiguration.{Arn,Mode}`, `InterceptorConfigurations`, `RoleArn`. GatewayTarget: `TargetConfiguration.Mcp.Lambda.LambdaArn`, `GatewayArn`, `CredentialProviderConfigurations`. Policy: `EnforcementMode`, `Definition.Cedar.Statement`, `PolicyEngineId`. |
+| Rule type per check | Guard (the item has the fields; no Lambda, no member role): AC-01 `CUSTOM_JWT` gateway without allowed clients or audience; AC-02 `LOG_ONLY` policy. Both returned the expected results: AC-01 COMPLIANT for the two JWT gateways; AC-02 NON_COMPLIANT for `inventory_guardrail` only. Resources a Guard `when` clause skips get no result. Custom Lambda (needs other APIs): AC-03 Runtime resource policy, AC-03 tool Lambda invokers, AC-06 subnet routes. |
+| Change-triggered Lambda rule | Works: one `ConfigurationItemChangeNotification` per resource. The daily-recorder question is moot: recording is continuous. |
+| Organization rule | Deployed from management in 1.5 minutes, only to team-a-dev, as `OrgConfigRule-config-spike-org-ac02-<suffix>` (created by `config-multiaccountsetup.amazonaws.com`); first results 20 seconds later, matching the account-level rule. `PutOrganizationConfigRule` enabled trusted access for `config-multiaccountsetup.amazonaws.com` and created `AWSServiceRoleForConfigMultiAccountSetup` in management. A custom Lambda organization rule (management Lambda, member role) was not exercised; box 3 proves it. |
+| On-demand evaluation | `StartConfigRulesEvaluation` from the member account (`OrganizationAccountAccessRole`) works on the `OrgConfigRule-*` rule; Deployer is denied (no identity-based permission). All 27 results of the four rules were re-recorded within 40 seconds; the Lambda rule got one change notification per resource plus one scheduled notification. Evaluation uses the last recorded item; it does not re-record. |
+| Service-linked role | Recorder `RoleArn` `arn:aws:iam::<account>:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig`. `AWSConfigServiceRolePolicy` already includes the AgentCore Get and List actions. |
+| Delivery | One bucket-policy statement for the organization works: `config.amazonaws.com` with `aws:SourceOrgID`, `PutObject` on `config/AWSLogs/*/Config/*` with `bucket-owner-full-control`. The writability check and a snapshot (4 KB for 15 items) arrived under the `config/` prefix. Tested same-account; the cross-account write to lz-logs is box 2's test. |
+| Cost | Items $0.003 each (15 at first discovery, then one per change); evaluations $0.001 each. A scan here is under 20 evaluations: about $0.02. Daily recording is $0.012 per item and leaves scans up to 24 hours stale. |
+
+Deploy lessons for the baseline:
+
+- The `AWS::IAM::ServiceLinkedRole` must be complete before the recorder: in one stack, CloudFormation started the recorder
+  during the role's consistency check, retried its create into `AlreadyExists`, and the rollback failed.
+- The recorder's create waits for a delivery channel, so the channel must not depend on the recorder (that deadlocked
+  for 9 minutes), and rules must depend on both.
+- Guard rule debug logging creates `/aws/config/config-rule/<rule>/<id>` log groups that never expire and aren't
+  deleted with the stack. Leave it off.
 
 ## Lessons for Phase 1
 
