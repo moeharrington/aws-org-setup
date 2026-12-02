@@ -1,0 +1,53 @@
+import type { EnvironmentName, LandingZoneConfig } from './landing-zone';
+
+export interface AgentCoreTeamConfig {
+  readonly name: string;
+  readonly environments: readonly EnvironmentName[];
+}
+
+export interface AgentCoreConfig {
+  /**
+   * Team environments where AgentCore is enabled. Only their accounts get the AWS Config prerequisites (and, later,
+   * the organization rules). To opt an environment out, remove it from the baseline StackSet before the
+   * service-linked role StackSet: Config refuses to delete its role while the recorder exists.
+   */
+  readonly teams: readonly AgentCoreTeamConfig[];
+}
+
+export const agentCoreConfig: AgentCoreConfig = {
+  teams: [{ name: 'team-a', environments: ['dev', 'stg', 'prd'] }],
+};
+
+/** What the recorder records and the organization rules evaluate. No AWS::Lambda::Function: deploys change it constantly. */
+export const AGENTCORE_RESOURCE_TYPES = [
+  'AWS::BedrockAgentCore::Runtime',
+  'AWS::BedrockAgentCore::Gateway',
+  'AWS::BedrockAgentCore::GatewayTarget',
+  'AWS::BedrockAgentCore::Policy',
+];
+
+export const CONFIG_RECORDER_NAME = 'lz-recorder';
+export const CONFIG_DELIVERY_CHANNEL_NAME = 'lz-delivery';
+/**
+ * Delivery bucket in the management account. Not lz-logs: Config's writes lack the Content-MD5 or checksum that its
+ * Object Lock default retention requires, so PutDeliveryChannel fails with InsufficientDeliveryPolicyException.
+ */
+export const configBucketName = (config: LandingZoneConfig) => `lz-config-${config.managementAccountId}-${config.homeRegion}`;
+/** Assumed in each enabled account by the management account's evaluator Lambda (custom organization rules). */
+export const CONFIG_EVALUATOR_ROLE_NAME = 'lz-config-evaluator';
+/** Execution role of that Lambda in the management account; the only principal the member role trusts. */
+export const CONFIG_EVALUATOR_FUNCTION_ROLE_NAME = 'lz-config-evaluator-function';
+
+export const CONFIG_SERVICE_ROLE_STACK_SET_NAME = 'lz-agentcore-config-role';
+export const AGENTCORE_BASELINE_STACK_SET_NAME = 'lz-agentcore-baseline';
+
+/** OU paths of the enabled environments, e.g. "Workloads/team-a/dev"; each must exist in the landing zone. */
+export function agentCoreOuPaths(agentCore: AgentCoreConfig, config: LandingZoneConfig): string[] {
+  return agentCore.teams.flatMap((team) => {
+    const landingZoneTeam = config.teams.find((t) => t.name === team.name);
+    return team.environments.map((env) => {
+      if (!landingZoneTeam?.environments.includes(env)) throw new Error(`AgentCore: no ${team.name}-${env} account`);
+      return `Workloads/${team.name}/${env}`;
+    });
+  });
+}

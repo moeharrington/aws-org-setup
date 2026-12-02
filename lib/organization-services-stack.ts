@@ -8,8 +8,13 @@ export interface OrganizationServicesStackProps extends StackProps {
   readonly rootId: string;
 }
 
-/** Services whose organization-wide features (org trail, org analyzer, root access) need trusted access when created through the API. */
-export const TRUSTED_SERVICE_PRINCIPALS = ['cloudtrail.amazonaws.com', 'access-analyzer.amazonaws.com', 'iam.amazonaws.com'];
+/** Services whose organization-wide features (org trail, org analyzer, root access, Config organization rules) need trusted access when created through the API. */
+export const TRUSTED_SERVICE_PRINCIPALS = [
+  'cloudtrail.amazonaws.com',
+  'access-analyzer.amazonaws.com',
+  'iam.amazonaws.com',
+  'config-multiaccountsetup.amazonaws.com',
+];
 
 /** Centralized root access: member accounts have no root credentials or password recovery; root tasks go through sts:AssumeRoot. */
 export const ROOT_ACCESS_FEATURES = ['RootCredentialsManagement', 'RootSessions'];
@@ -126,7 +131,7 @@ export class OrganizationServicesStack extends Stack {
       logGroup,
     });
 
-    // No onDelete: disabling trusted access would break the org trail, org analyzer and centralized root access.
+    // No onDelete: disabling trusted access would break the org trail, org analyzer, centralized root access and org Config rules.
     const trustedAccess = new Map<string, AwsCustomResource>();
     for (const servicePrincipal of TRUSTED_SERVICE_PRINCIPALS) {
       const resource = new AwsCustomResource(this, `TrustedAccess-${servicePrincipal.split('.')[0]}`, {

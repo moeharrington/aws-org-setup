@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "Low-cost enterprise-style AWS landing zone built with AWS CDK (TypeScript).",
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "synth": "cdk synth --strict",

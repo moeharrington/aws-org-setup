@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 import { App } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
+import { AGENTCORE_BASELINE_STACK_SET_NAME, CONFIG_SERVICE_ROLE_STACK_SET_NAME, agentCoreConfig, configBucketName } from '../../config/agentcore';
 import {
   ACCESS_ANALYZER_NAME,
   ALERTS_TOPIC_NAME,
@@ -32,7 +33,7 @@ import { parse as parseYaml } from 'yaml';
 
 // Same feature flags and bootstrap qualifier as `cdk synth`.
 const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
-const stacks = buildLandingZone(new App({ context }), landingZoneConfig);
+const stacks = buildLandingZone(new App({ context }), landingZoneConfig, agentCoreConfig);
 const allStacks = Object.values(stacks);
 
 describe('all stacks', () => {
@@ -127,13 +128,18 @@ describe('lz-organization-services', () => {
     assert.equal(JSON.parse(props.Create).service, 'ServiceCatalog');
   });
 
-  test('enables trusted access for CloudTrail, Access Analyzer and IAM', () => {
+  test('enables trusted access for CloudTrail, Access Analyzer, IAM and Config organization rules', () => {
     const enabled = customResources
       .filter((p) => typeof p.Create === 'string')
       .map((p) => JSON.parse(p.Create))
       .filter((call) => call.action === 'enableAWSServiceAccess')
       .map((call) => call.parameters.ServicePrincipal);
-    assert.deepEqual(enabled.sort(), ['access-analyzer.amazonaws.com', 'cloudtrail.amazonaws.com', 'iam.amazonaws.com']);
+    assert.deepEqual(enabled.sort(), [
+      'access-analyzer.amazonaws.com',
+      'cloudtrail.amazonaws.com',
+      'config-multiaccountsetup.amazonaws.com',
+      'iam.amazonaws.com',
+    ]);
   });
 
   test('centralizes member root access after IAM trusted access is enabled', () => {
@@ -790,6 +796,152 @@ describe('lz-workload-baseline', () => {
     const deps = stacks.workloadBaseline.dependencies.map((s) => s.stackName).sort();
     assert.deepEqual(deps, ['lz-accounts', 'lz-organization', 'lz-organization-services']);
     assert.equal(stacks.workloadBaseline.terminationProtection, true);
+  });
+});
+
+describe('lz-agentcore-baseline', () => {
+  const stack = stacks.agentCoreBaseline!;
+  const template = Template.fromStack(stack);
+  const stackSets = Object.entries(template.findResources('AWS::CloudFormation::StackSet'));
+  const named = (name: string) => stackSets.find(([, r]) => r.Properties.StackSetName === name)!;
+  const [roleLogicalId, roleStackSet] = named(CONFIG_SERVICE_ROLE_STACK_SET_NAME);
+  const [, baselineStackSet] = named(AGENTCORE_BASELINE_STACK_SET_NAME);
+  const { Resources: resources } = JSON.parse(baselineStackSet.Properties.TemplateBody);
+  const managementArn = (resource: string) => ({ 'Fn::Sub': `arn:\${AWS::Partition}:iam::537184156408:${resource}` });
+
+  test('exists only when AgentCore environments are configured, and only for landing-zone accounts', () => {
+    const build = (agentCore?: Parameters<typeof buildLandingZone>[2]) => buildLandingZone(new App({ context }), landingZoneConfig, agentCore);
+    assert.equal(build().agentCoreBaseline, undefined);
+    assert.equal(build({ teams: [{ name: 'team-a', environments: [] }] }).agentCoreBaseline, undefined);
+    assert.throws(() => build({ teams: [{ name: 'team-b', environments: ['dev'] }] }), /no team-b-dev account/);
+  });
+
+  test('two service-managed, auto-deploying StackSets target only the dev, stg and prd OUs', () => {
+    assert.equal(stackSets.length, 2);
+    for (const [, { Properties: p }] of stackSets) {
+      assert.equal(p.PermissionModel, 'SERVICE_MANAGED');
+      assert.equal(p.AutoDeployment.Enabled, true);
+      assert.equal(p.AutoDeployment.RetainStacksOnAccountRemoval, false);
+      assert.deepEqual(p.Capabilities, ['CAPABILITY_NAMED_IAM']);
+      const [group, ...others] = p.StackInstancesGroup;
+      assert.equal(others.length, 0);
+      assert.deepEqual(group.Regions, ['us-east-1']);
+      const outputs = group.DeploymentTargets.OrganizationalUnitIds.map((ou: any) => ou['Fn::GetStackOutput'].OutputName);
+      assert.deepEqual(outputs.map((o: string) => o.match(/^PublishOutputFnGetAttOuWorkloadsteama(dev|stg|prd)Id/)?.[1]), ['dev', 'stg', 'prd']);
+      assert.ok(Buffer.byteLength(p.TemplateBody) <= 51_200);
+    }
+  });
+
+  test('the first StackSet creates only the Config service-linked role', () => {
+    assert.deepEqual(JSON.parse(roleStackSet.Properties.TemplateBody).Resources, {
+      ConfigServiceLinkedRole: { Type: 'AWS::IAM::ServiceLinkedRole', Properties: { AWSServiceName: 'config.amazonaws.com' } },
+    });
+  });
+
+  test('the baseline waits for the role, on the first deployment and for accounts that join later', () => {
+    const [dependsOn, ...others] = baselineStackSet.Properties.AutoDeployment.DependsOn;
+    assert.equal(others.length, 0);
+    assert.match(
+      JSON.stringify(dependsOn),
+      new RegExp(`:cloudformation:us-east-1:537184156408:stackset/",\\{"Fn::GetAtt":\\["${roleLogicalId}","StackSetId"\\]\\}`),
+    );
+  });
+
+  test('records only the four AgentCore types, continuously, with the service-linked role', () => {
+    assert.deepEqual(resources.ConfigRecorder, {
+      Type: 'AWS::Config::ConfigurationRecorder',
+      Properties: {
+        Name: 'lz-recorder',
+        RoleARN: {
+          'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig',
+        },
+        RecordingGroup: {
+          AllSupported: false,
+          IncludeGlobalResourceTypes: false,
+          ResourceTypes: [
+            'AWS::BedrockAgentCore::Runtime',
+            'AWS::BedrockAgentCore::Gateway',
+            'AWS::BedrockAgentCore::GatewayTarget',
+            'AWS::BedrockAgentCore::Policy',
+          ],
+          RecordingStrategy: { UseOnly: 'INCLUSION_BY_RESOURCE_TYPES' },
+        },
+        RecordingMode: { RecordingFrequency: 'CONTINUOUS' },
+      },
+    });
+  });
+
+  test('delivers to the Config bucket without waiting for the recorder', () => {
+    assert.deepEqual(resources.ConfigDeliveryChannel, {
+      Type: 'AWS::Config::DeliveryChannel',
+      Properties: { Name: 'lz-delivery', S3BucketName: configBucketName(landingZoneConfig) },
+    });
+  });
+
+  test('Config bucket has no Object Lock, is private, TLS-only, expires after 3 days and is retained', () => {
+    template.resourceCountIs('AWS::S3::Bucket', 1);
+    const [bucket] = Object.values(template.findResources('AWS::S3::Bucket'));
+    assert.equal(bucket.Properties.BucketName, 'lz-config-537184156408-us-east-1');
+    assert.equal(bucket.Properties.ObjectLockEnabled, undefined);
+    assert.equal(bucket.Properties.ObjectLockConfiguration, undefined);
+    assert.equal(bucket.DeletionPolicy, 'Retain');
+    assert.deepEqual(bucket.Properties.PublicAccessBlockConfiguration, {
+      BlockPublicAcls: true,
+      BlockPublicPolicy: true,
+      IgnorePublicAcls: true,
+      RestrictPublicBuckets: true,
+    });
+    assert.deepEqual(bucket.Properties.OwnershipControls, { Rules: [{ ObjectOwnership: 'BucketOwnerEnforced' }] });
+    assert.equal(bucket.Properties.BucketEncryption.ServerSideEncryptionConfiguration[0].ServerSideEncryptionByDefault.SSEAlgorithm, 'AES256');
+    assert.deepEqual(bucket.Properties.LifecycleConfiguration.Rules, [{ Id: 'expire-config-history', Status: 'Enabled', ExpirationInDays: 3 }]);
+  });
+
+  test('only Config in the organization checks the bucket and writes under AWSLogs/*/Config/', () => {
+    const [[bucketId], [policyLogicalId, policy]] = [
+      Object.keys(template.findResources('AWS::S3::Bucket')),
+      Object.entries(template.findResources('AWS::S3::BucketPolicy'))[0],
+    ];
+    const statements: Record<string, any>[] = policy.Properties.PolicyDocument.Statement;
+    assert.ok(statements.some((s) => s.Effect === 'Deny' && s.Condition?.Bool?.['aws:SecureTransport'] === 'false'));
+    const allows = statements.filter((s) => s.Effect === 'Allow');
+    assert.deepEqual(allows.map((s) => s.Principal), [{ Service: 'config.amazonaws.com' }, { Service: 'config.amazonaws.com' }]);
+    const [check, write] = allows;
+    const organizationId = /^\{"Fn::GetStackOutput":\{"StackName":"lz-organization".*OrganizationId/;
+    assert.deepEqual(check.Action, ['s3:GetBucketAcl', 's3:ListBucket']);
+    assert.deepEqual(check.Resource, { 'Fn::GetAtt': [bucketId, 'Arn'] });
+    assert.deepEqual(Object.keys(check.Condition.StringEquals), ['aws:SourceOrgID']);
+    assert.match(JSON.stringify(check.Condition.StringEquals['aws:SourceOrgID']), organizationId);
+    assert.equal(write.Action, 's3:PutObject');
+    assert.match(JSON.stringify(write.Resource), /,"\/AWSLogs\/\*\/Config\/\*"\]\]\}$/);
+    assert.deepEqual(Object.keys(write.Condition.StringEquals).sort(), ['aws:SourceOrgID', 's3:x-amz-acl']);
+    assert.equal(write.Condition.StringEquals['s3:x-amz-acl'], 'bucket-owner-full-control');
+    assert.match(JSON.stringify(write.Condition.StringEquals['aws:SourceOrgID']), organizationId);
+    // PutDeliveryChannel checks the bucket policy, so no account gets the baseline before it.
+    assert.deepEqual(baselineStackSet.DependsOn, [policyLogicalId]);
+  });
+
+  test('evaluator role is trusted only by the management evaluator Lambda role and only reads, apart from reporting', () => {
+    const role = resources.ConfigEvaluatorRole.Properties;
+    assert.equal(role.RoleName, 'lz-config-evaluator');
+    assert.deepEqual(role.AssumeRolePolicyDocument.Statement, [
+      {
+        Effect: 'Allow',
+        Principal: { AWS: managementArn('root') },
+        Action: 'sts:AssumeRole',
+        Condition: { ArnEquals: { 'aws:PrincipalArn': managementArn('role/lz-config-evaluator-function') } },
+      },
+    ]);
+    const statements: any[] = role.Policies.flatMap((p: any) => p.PolicyDocument.Statement);
+    const actions: string[] = statements.flatMap((s) => [s.Action].flat());
+    for (const action of actions) assert.ok(!action.includes('*'), action);
+    assert.deepEqual(actions.filter((a) => !/^[a-z0-9-]+:(Get|List|Describe|Simulate)/.test(a)), ['config:PutEvaluations']);
+    assert.deepEqual(Object.keys(resources).sort(), ['ConfigDeliveryChannel', 'ConfigEvaluatorRole', 'ConfigRecorder']);
+  });
+
+  test('deploys after StackSets trusted access', () => {
+    const deps = stack.dependencies.map((s) => s.stackName).sort();
+    assert.deepEqual(deps, ['lz-organization', 'lz-organization-services']);
+    assert.equal(stack.terminationProtection, true);
   });
 });
 

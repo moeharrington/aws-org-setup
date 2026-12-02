@@ -1,6 +1,8 @@
 import type { App, Environment } from 'aws-cdk-lib';
+import type { AgentCoreConfig } from '../config/agentcore';
 import type { LandingZoneConfig } from '../config/landing-zone';
 import { AccountsStack } from './accounts-stack';
+import { AgentCoreBaselineStack } from './agentcore-baseline-stack';
 import { CostAlertsStack } from './cost-alerts-stack';
 import { IdentityCenterAccessStack, IdentityCenterStack } from './identity-center-stack';
 import { OrganizationServicesStack } from './organization-services-stack';
@@ -10,7 +12,7 @@ import { ServiceCatalogStack } from './service-catalog-stack';
 import { ServiceControlPoliciesStack } from './service-control-policies-stack';
 import { WorkloadBaselineStack } from './workload-baseline-stack';
 
-export function buildLandingZone(app: App, config: LandingZoneConfig) {
+export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?: AgentCoreConfig) {
   const env: Environment = { account: config.managementAccountId, region: config.homeRegion };
   const tags = { 'lz:managed-by': 'cdk' };
 
@@ -108,6 +110,23 @@ export function buildLandingZone(app: App, config: LandingZoneConfig) {
   serviceCatalog.addStackDependency(organizationServices);
   serviceCatalog.addStackDependency(workloadBaseline);
 
+  // Opt-in: no AgentCore prerequisites anywhere unless environments are configured.
+  let agentCoreBaseline: AgentCoreBaselineStack | undefined;
+  if (agentCore?.teams.some((team) => team.environments.length > 0)) {
+    agentCoreBaseline = new AgentCoreBaselineStack(app, 'lz-agentcore-baseline', {
+      env,
+      tags,
+      config,
+      agentCore,
+      ouIds: organization.ouIds,
+      organizationId: organization.organization.attrId,
+      terminationProtection: true,
+      description: 'Landing zone: AWS Config prerequisites in AgentCore-enabled accounts',
+    });
+    // Service-managed StackSets need StackSets trusted access.
+    agentCoreBaseline.addStackDependency(organizationServices);
+  }
+
   return {
     organization,
     organizationServices,
@@ -119,5 +138,6 @@ export function buildLandingZone(app: App, config: LandingZoneConfig) {
     workloadBaseline,
     serviceControlPolicies,
     serviceCatalog,
+    ...(agentCoreBaseline && { agentCoreBaseline }),
   };
 }

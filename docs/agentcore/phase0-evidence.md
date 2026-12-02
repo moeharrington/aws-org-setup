@@ -160,7 +160,7 @@ Recorded 2026-11-20 for Phase 1. Platform scope stays minimal until the account 
 | Publishing identity | PlatformAdmin, locally. A dedicated release role and pipeline come with the additional accounts. |
 | Governance model | SCP wherever a native key exists; AWS Config where it doesn't; constructs make the compliant path the default; a resource too critical for teams to create is removed from Deployer and CloudFormation permissions and provided through Service Catalog; the rest is team responsibility. |
 | Service Catalog-only AgentCore resources | None for now. |
-| Detective checks | Organization AWS Config rules (Guard where the configuration item carries the fields, custom Lambda otherwise) deployed from the management account and run on demand by the admin (`lz-admin`, through `OrganizationAccountAccessRole`). Member accounts get a recorder limited to the AgentCore types the rules evaluate, recording continuously (cheaper per item than daily, and on-demand scans see current state), delivering to the `config/` prefix in lz-logs. See [the spike](#phase-1-aws-config-spike-team-a-dev-2026-12-02). |
+| Detective checks | Organization AWS Config rules (Guard where the configuration item carries the fields, custom Lambda otherwise) deployed from the management account and run on demand by the admin (`lz-admin`, through `OrganizationAccountAccessRole`). Member accounts get a recorder limited to the AgentCore types the rules evaluate, recording continuously (cheaper per item than daily, and on-demand scans see current state), delivering to `lz-config-<management account>-<region>` in management (not lz-logs; see [account prerequisites](#phase-1-account-prerequisites-2026-12-02)). See [the spike](#phase-1-aws-config-spike-team-a-dev-2026-12-02). |
 | Runtime network | SCP requires VPC mode; AWS Config checks the subnets and their egress. |
 | Tool Lambdas | The construct grants invoke only to the gateway role; AWS Config flags other invokers; otherwise team responsibility. |
 | Rejected | Tag-based locks (`lz-agentcore-protected`, `lz-agentcore-invoker`) and a platform release path for AgentCore resources, piloted 2026-11-20. |
@@ -198,7 +198,7 @@ events, two Guard rules (AC-01, AC-02), and an optional management stack with on
 | Organization rule | Deployed from management in 1.5 minutes, only to team-a-dev, as `OrgConfigRule-config-spike-org-ac02-<suffix>` (created by `config-multiaccountsetup.amazonaws.com`); first results 20 seconds later, matching the account-level rule. `PutOrganizationConfigRule` enabled trusted access for `config-multiaccountsetup.amazonaws.com` and created `AWSServiceRoleForConfigMultiAccountSetup` in management. A custom Lambda organization rule (management Lambda, member role) was not exercised; box 3 proves it. |
 | On-demand evaluation | `StartConfigRulesEvaluation` from the member account (`OrganizationAccountAccessRole`) works on the `OrgConfigRule-*` rule; Deployer is denied (no identity-based permission). All 27 results of the four rules were re-recorded within 40 seconds; the Lambda rule got one change notification per resource plus one scheduled notification. Evaluation uses the last recorded item; it does not re-record. |
 | Service-linked role | Recorder `RoleArn` `arn:aws:iam::<account>:role/aws-service-role/config.amazonaws.com/AWSServiceRoleForConfig`. `AWSConfigServiceRolePolicy` already includes the AgentCore Get and List actions. |
-| Delivery | One bucket-policy statement for the organization works: `config.amazonaws.com` with `aws:SourceOrgID`, `PutObject` on `config/AWSLogs/*/Config/*` with `bucket-owner-full-control`. The writability check and a snapshot (4 KB for 15 items) arrived under the `config/` prefix. Tested same-account; the cross-account write to lz-logs is box 2's test. |
+| Delivery | One bucket-policy statement for the organization works: `config.amazonaws.com` with `aws:SourceOrgID`, `PutObject` on `config/AWSLogs/*/Config/*` with `bucket-owner-full-control`. The writability check and a snapshot (4 KB for 15 items) arrived under the `config/` prefix. Tested same-account, in a bucket without Object Lock; cross-account is proven in [account prerequisites](#phase-1-account-prerequisites-2026-12-02). |
 | Cost | Items $0.003 each (15 at first discovery, then one per change); evaluations $0.001 each. A scan here is under 20 evaluations: about $0.02. Daily recording is $0.012 per item and leaves scans up to 24 hours stale. |
 
 Deploy lessons for the baseline:
@@ -209,6 +209,28 @@ Deploy lessons for the baseline:
   for 9 minutes), and rules must depend on both.
 - Guard rule debug logging creates `/aws/config/config-rule/<rule>/<id>` log groups that never expire and aren't
   deleted with the stack. Leave it off.
+
+## Phase 1 account prerequisites (2026-12-02)
+
+`lz-agentcore-baseline` (management): the bucket `lz-config-537184156408-us-east-1` and two service-managed StackSets on
+the team-a dev, stg and prd OUs. `lz-agentcore-config-role` creates `AWSServiceRoleForConfig`; `lz-agentcore-baseline`
+(`AutoDeployment.DependsOn` the first) creates `lz-recorder`, `lz-delivery` and `lz-config-evaluator`.
+`lz-organization-services` adds trusted access for `config-multiaccountsetup.amazonaws.com`.
+
+| Check | Result |
+| --- | --- |
+| StackSets | Role StackSet CREATE succeeded 20:42:09–20:42:56, baseline 20:43:17–20:43:54; all six instances SUCCEEDED. |
+| Recorder (dev, stg, prd) | `lz-recorder`, service-linked role, `INCLUSION_BY_RESOURCE_TYPES` for the four AgentCore types, no global types, CONTINUOUS; recording `true`, last status SUCCESS. |
+| Delivery (dev, stg, prd) | `lz-delivery` to `lz-config-537184156408-us-east-1`. `ConfigWritabilityCheckFile` arrived from all three accounts at 20:43:53 under `AWSLogs/<account>/Config/`: the cross-account write works with one `config.amazonaws.com` + `aws:SourceOrgID` statement. |
+| Evaluator role (dev, stg, prd) | `lz-config-evaluator` trusts `537184156408:root` only with `aws:PrincipalArn` = `role/lz-config-evaluator-function`. |
+
+- The first deploy delivered to lz-logs and failed: `AWS::Config::DeliveryChannel` NotStabilized ("Exceeded attempts to
+  wait") in all three accounts. A temporary team-a-dev bucket with the same Object Lock default retention failed the same
+  way and worked once the default retention was removed: Config's `PutObject` lacks the Content-MD5 or checksum that
+  default retention requires. Config history therefore goes to its own bucket without Object Lock, expiring with the
+  log retention; members can't reach it, and lz-logs keeps its retention for CloudTrail.
+- The failed stack rolled back cleanly (StackSets deleted); with termination protection it must be disabled before the
+  stack can be deleted and recreated.
 
 ## Lessons for Phase 1
 
