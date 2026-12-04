@@ -6,7 +6,7 @@ import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
-import type { AgentNetwork } from './network';
+import { accountVpc } from './account-vpc';
 
 /** Every action that invokes a Runtime; the resource policy denies all of them to anyone but the allowed gateways. */
 export const RUNTIME_INVOKE_ACTIONS = [
@@ -22,7 +22,8 @@ export interface AgentRuntimeProps {
   readonly runtimeName: string;
   /** Directory with `main.py` (the entrypoint), any other `.py` modules and `requirements.txt`. */
   readonly codePath: string;
-  readonly network: AgentNetwork;
+  /** @default the account VPC */
+  readonly vpc?: ec2.IVpc;
   /** Bedrock model or inference profile IDs the agent may invoke, e.g. `us.amazon.nova-lite-v1:0`. */
   readonly models?: string[];
   readonly environmentVariables?: Record<string, string>;
@@ -31,8 +32,8 @@ export interface AgentRuntimeProps {
 }
 
 /**
- * A Python agent Runtime in VPC mode on isolated subnets. Its resource policy denies invocation to everyone except the
- * gateways passed to `allowGateway`, so it can only be reached through a gateway.
+ * A Python agent Runtime in VPC mode on the account VPC's isolated subnets. Its resource policy denies invocation to
+ * everyone except the gateways passed to `allowGateway`, so it can only be reached through a gateway.
  */
 export class AgentRuntime extends Construct {
   readonly runtime: agentcore.Runtime;
@@ -50,7 +51,7 @@ export class AgentRuntime extends Construct {
         bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(props.codePath, dir) } },
       }),
       networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(this, {
-        vpc: props.network.vpc,
+        vpc: props.vpc ?? accountVpc(this),
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       }),
       environmentVariables: props.environmentVariables,

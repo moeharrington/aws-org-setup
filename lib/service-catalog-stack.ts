@@ -12,9 +12,16 @@ import {
 } from 'aws-cdk-lib/aws-servicecatalog';
 import { Provider } from 'aws-cdk-lib/custom-resources';
 import type { Construct } from 'constructs';
-import { CATALOG_LAUNCH_ROLE_NAME, CATALOG_PORTFOLIO_NAME, type LandingZoneConfig } from '../config/landing-zone';
+import {
+  ACCOUNT_SERVICES_PORTFOLIO_NAME,
+  CATALOG_LAUNCH_ROLE_NAME,
+  CATALOG_PORTFOLIO_NAME,
+  ENDPOINTS_LAUNCH_ROLE_NAME,
+  type LandingZoneConfig,
+} from '../config/landing-zone';
 import { PipelineProduct } from './catalog/pipeline-product';
 import { RepositoryProduct } from './catalog/repository-product';
+import { VpcEndpointsProduct } from './catalog/vpc-endpoints-product';
 
 /** Committed product templates: a released version can't change, a template change needs a new version name. */
 export const PRODUCT_SNAPSHOT_DIRECTORY = join(__dirname, '..', 'product-stack-snapshots');
@@ -35,7 +42,17 @@ export const CATALOG_PRODUCTS = {
       'CI/CD for a repository with a CDK app: Dev on push, Stg and Prd after approval, optional check stages. ' +
       'Terminating the product deletes the pipeline only.',
   },
+  vpcEndpoints: {
+    name: 'lz-vpc-endpoints',
+    version: 'v1',
+    description:
+      'Interface endpoints in the account VPC (Bedrock Runtime, AgentCore Gateway, optionally CloudWatch Logs), about ' +
+      '$7/month each. Provision once per account; terminating removes them.',
+  },
 } as const;
+
+/** Products of the account-services portfolio, which every team account sees; the rest are for tooling accounts. */
+const ACCOUNT_SERVICES: readonly (keyof typeof CATALOG_PRODUCTS)[] = ['vpcEndpoints'];
 
 /** CloudFormation has no OU share resource; Service Catalog runs one share operation per portfolio at a time. */
 const SHARE_HANDLER = `
@@ -99,11 +116,14 @@ export interface ServiceCatalogStackProps extends StackProps {
 }
 
 /**
- * Self-service portfolio in the management account, shared with every team's tooling OU: Deployers provision a
- * repository and a platform-owned pipeline. Products run with the tooling account's lz-catalog-launch role.
+ * Two portfolios in the management account. The self-service portfolio, shared with every team's tooling OU: Deployers
+ * provision a repository and a platform-owned pipeline with the tooling account's lz-catalog-launch role. The account
+ * services portfolio, shared with every team OU: Deployers add interface endpoints to the account VPC with
+ * lz-catalog-endpoints-launch.
  */
 export class ServiceCatalogStack extends Stack {
   readonly portfolio: Portfolio;
+  readonly accountServicesPortfolio: Portfolio;
   readonly productStacks: Record<keyof typeof CATALOG_PRODUCTS, ProductStack>;
 
   constructor(scope: Construct, id: string, props: ServiceCatalogStackProps) {
@@ -115,13 +135,19 @@ export class ServiceCatalogStack extends Stack {
       providerName: 'Platform team',
       description: 'Landing zone self-service: repositories and CI/CD pipelines for team tooling accounts',
     });
+    this.accountServicesPortfolio = new Portfolio(this, 'AccountServicesPortfolio', {
+      displayName: ACCOUNT_SERVICES_PORTFOLIO_NAME,
+      providerName: 'Platform team',
+      description: 'Landing zone account services: interface endpoints for the account VPC',
+    });
 
     this.productStacks = {
       repository: new RepositoryProduct(this, 'RepositoryProduct'),
       pipeline: new PipelineProduct(this, 'PipelineProduct'),
+      vpcEndpoints: new VpcEndpointsProduct(this, 'VpcEndpointsProduct'),
     };
 
-    let launchRole: IRole | undefined;
+    const launchRoles = new Map<Portfolio, IRole>();
     for (const [key, definition] of Object.entries(CATALOG_PRODUCTS) as [keyof typeof CATALOG_PRODUCTS, (typeof CATALOG_PRODUCTS)[keyof typeof CATALOG_PRODUCTS]][]) {
       const history = new ProductStackHistory(this, `${definition.name}-history`, {
         productStack: this.productStacks[key],
@@ -135,14 +161,24 @@ export class ServiceCatalogStack extends Stack {
         description: definition.description,
         productVersions: [history.currentVersion()],
       });
-      this.portfolio.addProduct(product);
+      const portfolio = ACCOUNT_SERVICES.includes(key) ? this.accountServicesPortfolio : this.portfolio;
+      portfolio.addProduct(product);
       // The launch role name must exist in this account too; the first call creates it (without permissions).
-      if (launchRole) this.portfolio.setLocalLaunchRole(product, launchRole);
-      else launchRole = this.portfolio.setLocalLaunchRoleName(product, CATALOG_LAUNCH_ROLE_NAME);
+      const launchRole = launchRoles.get(portfolio);
+      if (launchRole) portfolio.setLocalLaunchRole(product, launchRole);
+      else {
+        const roleName = portfolio === this.portfolio ? CATALOG_LAUNCH_ROLE_NAME : ENDPOINTS_LAUNCH_ROLE_NAME;
+        launchRoles.set(portfolio, portfolio.setLocalLaunchRoleName(product, roleName));
+      }
     }
 
     const provisioners = new CfnPortfolioPrincipalAssociation(this, 'DeployerAccess', {
       portfolioId: this.portfolio.portfolioId,
+      principalArn: CATALOG_PROVISIONER_PATTERN,
+      principalType: 'IAM_PATTERN',
+    });
+    const accountServicesProvisioners = new CfnPortfolioPrincipalAssociation(this, 'AccountServicesDeployerAccess', {
+      portfolioId: this.accountServicesPortfolio.portfolioId,
       principalArn: CATALOG_PROVISIONER_PATTERN,
       principalType: 'IAM_PATTERN',
     });
@@ -163,7 +199,7 @@ export class ServiceCatalogStack extends Stack {
     shareHandler.addToRolePolicy(
       new PolicyStatement({
         actions: ['servicecatalog:CreatePortfolioShare', 'servicecatalog:DeletePortfolioShare'],
-        resources: [this.portfolio.portfolioArn],
+        resources: [this.portfolio.portfolioArn, this.accountServicesPortfolio.portfolioArn],
       }),
     );
     // Service Catalog checks the OU with the caller's credentials.
@@ -186,6 +222,18 @@ export class ServiceCatalogStack extends Stack {
       });
       share.node.addDependency(this.portfolio, provisioners);
       // One share operation at a time.
+      if (previous) share.node.addDependency(previous);
+      previous = share;
+    }
+    for (const team of config.teams) {
+      const ouId = ouIds.get(`Workloads/${team.name}`);
+      if (!ouId) throw new Error(`Team ${team.name} needs a Workloads/${team.name} OU`);
+      const share = new CustomResource(this, `AccountServicesShare-${team.name}`, {
+        serviceToken: provider.serviceToken,
+        resourceType: 'Custom::PortfolioOrganizationShare',
+        properties: { PortfolioId: this.accountServicesPortfolio.portfolioId, OrganizationalUnitId: ouId },
+      });
+      share.node.addDependency(this.accountServicesPortfolio, accountServicesProvisioners);
       if (previous) share.node.addDependency(previous);
       previous = share;
     }

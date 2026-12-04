@@ -6,7 +6,7 @@ import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
-import { AgentGateway, AgentNetwork, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
+import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
 
 // P3 event-driven agent. An SNS event starts a trigger Lambda, which calls the agent through an IAM ingress gateway
 // with its own role; the agent reads tickets through an IAM tools gateway with the Runtime role.
@@ -44,7 +44,6 @@ tools.addLambdaTool('tickets', {
 const runtime = new AgentRuntime(stack, 'Agent', {
   runtimeName: NAME.replace(/-/g, '_'),
   codePath: join(__dirname, '..', 'agent'),
-  network: new AgentNetwork(stack, 'Network'),
   models: [MODEL_ID],
   environmentVariables: { TOOLS_GATEWAY_URL: tools.url, MODEL_ID },
 });

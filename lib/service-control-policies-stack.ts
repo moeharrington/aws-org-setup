@@ -5,6 +5,8 @@ import {
   CDK_QUALIFIER,
   CICD_ONLY_ENVIRONMENTS,
   CICD_ONLY_SCP_NAME,
+  ENDPOINTS_LAUNCH_ROLE_NAME,
+  NETWORK_GUARDRAILS_SCP_NAME,
   PIPELINE_ARTIFACT_BUCKET_PREFIX,
   PLATFORM_PARAMETER_PREFIX,
   WORKLOAD_BOUNDARY_NAME,
@@ -201,6 +203,53 @@ export const CICD_ONLY_POLICY = {
   ],
 };
 
+/**
+ * Attached to the Workloads OU: each account has one VPC, created by the platform. Teams may not change it or create
+ * another; interface endpoints come only from the lz-vpc-endpoints catalog product. Security groups stay with teams.
+ */
+export const NETWORK_GUARDRAILS_POLICY = {
+  Version: '2012-10-17',
+  Statement: [
+    {
+      Sid: 'PlatformNetworkOnly',
+      Effect: 'Deny',
+      Action: [
+        'ec2:CreateVpc',
+        'ec2:DeleteVpc',
+        'ec2:ModifyVpcAttribute',
+        'ec2:*VpcCidrBlock',
+        'ec2:CreateDefault*',
+        'ec2:CreateSubnet',
+        'ec2:DeleteSubnet',
+        'ec2:ModifySubnetAttribute',
+        'ec2:*Route',
+        'ec2:CreateRouteTable',
+        'ec2:DeleteRouteTable',
+        'ec2:AssociateRouteTable',
+        'ec2:DisassociateRouteTable',
+        'ec2:ReplaceRouteTableAssociation',
+        'ec2:*InternetGateway',
+        'ec2:*NatGateway',
+        'ec2:*VpnGateway',
+        'ec2:*VpcPeeringConnection',
+        'ec2:*TransitGatewayVpcAttachment',
+        'ec2:CreateNetworkAcl*',
+        'ec2:DeleteNetworkAcl*',
+        'ec2:ReplaceNetworkAcl*',
+      ],
+      Resource: '*',
+      Condition: exceptPlatform,
+    },
+    {
+      Sid: 'EndpointsThroughCatalog',
+      Effect: 'Deny',
+      Action: ['ec2:CreateVpcEndpoint', 'ec2:ModifyVpcEndpoint', 'ec2:DeleteVpcEndpoints'],
+      Resource: '*',
+      Condition: { ArnNotLike: { 'aws:PrincipalArn': [...PLATFORM_PRINCIPALS, `arn:aws:iam::*:role/${ENDPOINTS_LAUNCH_ROLE_NAME}`] } },
+    },
+  ],
+};
+
 export interface ServiceControlPoliciesStackProps extends StackProps {
   readonly config: LandingZoneConfig;
   /** OU id keyed by path, e.g. "Workloads/team-a/prd". */
@@ -223,6 +272,14 @@ export class ServiceControlPoliciesStack extends Stack {
       description: 'Landing zone: no leaving the org, workload boundary required, platform roles and CDK bootstrap protected',
       type: 'SERVICE_CONTROL_POLICY',
       content: WORKLOAD_GUARDRAILS_POLICY,
+      targetIds: [ouId('Workloads')],
+    });
+
+    new CfnPolicy(this, 'NetworkGuardrails', {
+      name: NETWORK_GUARDRAILS_SCP_NAME,
+      description: 'Landing zone: one platform VPC per account; interface endpoints only through the catalog',
+      type: 'SERVICE_CONTROL_POLICY',
+      content: NETWORK_GUARDRAILS_POLICY,
       targetIds: [ouId('Workloads')],
     });
 

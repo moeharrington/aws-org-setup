@@ -1,0 +1,249 @@
+{
+  "Parameters": {
+    "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/lz/network/vpc-id"
+    },
+    "SsmParameterValuelznetworksubnetidsC96584B6F00A464EAD1953AFF4B05118Parameter": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/lz/network/subnet-ids"
+    },
+    "SsmParameterValuelznetworkvpccidrC96584B6F00A464EAD1953AFF4B05118Parameter": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/lz/network/vpc-cidr"
+    },
+    "BedrockRuntime": {
+      "Type": "String",
+      "Default": "true",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Interface endpoint for Bedrock Runtime (model calls)"
+    },
+    "AgentCoreGateway": {
+      "Type": "String",
+      "Default": "true",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Interface endpoint for AgentCore Gateway (tool calls)"
+    },
+    "Logs": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": [
+        "true",
+        "false"
+      ],
+      "Description": "Interface endpoint for CloudWatch Logs"
+    }
+  },
+  "Resources": {
+    "EndpointSecurityGroupF840B798": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Landing zone: HTTPS from the account VPC to its interface endpoints",
+        "SecurityGroupEgress": [
+          {
+            "CidrIp": "255.255.255.255/32",
+            "Description": "Disallow all traffic",
+            "FromPort": 252,
+            "IpProtocol": "icmp",
+            "ToPort": 86
+          }
+        ],
+        "SecurityGroupIngress": [
+          {
+            "CidrIp": {
+              "Ref": "SsmParameterValuelznetworkvpccidrC96584B6F00A464EAD1953AFF4B05118Parameter"
+            },
+            "Description": {
+              "Fn::Join": [
+                "",
+                [
+                  "from ",
+                  {
+                    "Ref": "SsmParameterValuelznetworkvpccidrC96584B6F00A464EAD1953AFF4B05118Parameter"
+                  },
+                  ":443"
+                ]
+              ]
+            },
+            "FromPort": 443,
+            "IpProtocol": "tcp",
+            "ToPort": 443
+          }
+        ],
+        "VpcId": {
+          "Ref": "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter"
+        }
+      }
+    },
+    "BedrockRuntimeEndpointD9440E01": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "PrivateDnsEnabled": true,
+        "SecurityGroupIds": [
+          {
+            "Fn::GetAtt": [
+              "EndpointSecurityGroupF840B798",
+              "GroupId"
+            ]
+          }
+        ],
+        "ServiceName": {
+          "Fn::Join": [
+            "",
+            [
+              "com.amazonaws.",
+              {
+                "Ref": "AWS::Region"
+              },
+              ".bedrock-runtime"
+            ]
+          ]
+        },
+        "SubnetIds": [
+          {
+            "Fn::Select": [
+              0,
+              {
+                "Fn::Split": [
+                  ",",
+                  {
+                    "Ref": "SsmParameterValuelznetworksubnetidsC96584B6F00A464EAD1953AFF4B05118Parameter"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "VpcEndpointType": "Interface",
+        "VpcId": {
+          "Ref": "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter"
+        }
+      },
+      "Condition": "BedrockRuntimeEnabled"
+    },
+    "AgentCoreGatewayEndpointBAFCD660": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "PrivateDnsEnabled": true,
+        "SecurityGroupIds": [
+          {
+            "Fn::GetAtt": [
+              "EndpointSecurityGroupF840B798",
+              "GroupId"
+            ]
+          }
+        ],
+        "ServiceName": {
+          "Fn::Join": [
+            "",
+            [
+              "com.amazonaws.",
+              {
+                "Ref": "AWS::Region"
+              },
+              ".bedrock-agentcore.gateway"
+            ]
+          ]
+        },
+        "SubnetIds": [
+          {
+            "Fn::Select": [
+              0,
+              {
+                "Fn::Split": [
+                  ",",
+                  {
+                    "Ref": "SsmParameterValuelznetworksubnetidsC96584B6F00A464EAD1953AFF4B05118Parameter"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "VpcEndpointType": "Interface",
+        "VpcId": {
+          "Ref": "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter"
+        }
+      },
+      "Condition": "AgentCoreGatewayEnabled"
+    },
+    "LogsEndpointF332AD3D": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "PrivateDnsEnabled": true,
+        "SecurityGroupIds": [
+          {
+            "Fn::GetAtt": [
+              "EndpointSecurityGroupF840B798",
+              "GroupId"
+            ]
+          }
+        ],
+        "ServiceName": {
+          "Fn::Join": [
+            "",
+            [
+              "com.amazonaws.",
+              {
+                "Ref": "AWS::Region"
+              },
+              ".logs"
+            ]
+          ]
+        },
+        "SubnetIds": [
+          {
+            "Fn::Select": [
+              0,
+              {
+                "Fn::Split": [
+                  ",",
+                  {
+                    "Ref": "SsmParameterValuelznetworksubnetidsC96584B6F00A464EAD1953AFF4B05118Parameter"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "VpcEndpointType": "Interface",
+        "VpcId": {
+          "Ref": "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter"
+        }
+      },
+      "Condition": "LogsEnabled"
+    }
+  },
+  "Conditions": {
+    "BedrockRuntimeEnabled": {
+      "Fn::Equals": [
+        {
+          "Ref": "BedrockRuntime"
+        },
+        "true"
+      ]
+    },
+    "AgentCoreGatewayEnabled": {
+      "Fn::Equals": [
+        {
+          "Ref": "AgentCoreGateway"
+        },
+        "true"
+      ]
+    },
+    "LogsEnabled": {
+      "Fn::Equals": [
+        {
+          "Ref": "Logs"
+        },
+        "true"
+      ]
+    }
+  }
+}

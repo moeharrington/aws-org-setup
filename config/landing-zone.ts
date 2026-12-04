@@ -104,6 +104,20 @@ export const CICD_ONLY_ENVIRONMENTS: readonly EnvironmentName[] = ['stg', 'prd',
 
 export const workloadBaselineStackSetName = (team: string) => `lz-${team}-workload-baseline`;
 export const toolingBaselineStackSetName = (team: string) => `lz-${team}-tooling-baseline`;
+export const networkStackSetName = (team: string) => `lz-${team}-network`;
+export const NETWORK_GUARDRAILS_SCP_NAME = 'lz-network-guardrails';
+
+/**
+ * The one VPC in every team account, created by the platform: isolated subnets, no internet or NAT gateway. Agent
+ * Runtimes in VPC mode support only some AZ IDs (use1-az1, -az2, -az4, -az6).
+ */
+export const ACCOUNT_NETWORK = {
+  cidr: '10.0.0.0/16',
+  subnets: [{ availabilityZoneId: 'use1-az1', cidr: '10.0.0.0/24' }],
+} as const;
+/** Launch role of the lz-vpc-endpoints product, in every team account; the only non-platform role that may manage endpoints. */
+export const ENDPOINTS_LAUNCH_ROLE_NAME = 'lz-catalog-endpoints-launch';
+export const ACCOUNT_SERVICES_PORTFOLIO_NAME = 'lz-account-services';
 
 /** Service Catalog launch role: same name in the management account (portfolio owner) and every tooling account. */
 export const CATALOG_LAUNCH_ROLE_NAME = 'lz-catalog-launch';

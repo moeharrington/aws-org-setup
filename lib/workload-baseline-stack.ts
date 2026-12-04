@@ -5,12 +5,15 @@ import { CfnStackSet } from 'aws-cdk-lib/aws-cloudformation';
 import type { Construct } from 'constructs';
 import { parse } from 'yaml';
 import {
+  ACCOUNT_NETWORK,
   CATALOG_LAUNCH_ROLE_NAME,
   CDK_QUALIFIER,
+  ENDPOINTS_LAUNCH_ROLE_NAME,
   PIPELINE_ARTIFACT_BUCKET_NAME,
   PIPELINE_ENVIRONMENTS,
   PLATFORM_PARAMETER_PREFIX,
   WORKLOAD_BOUNDARY_NAME,
+  networkStackSetName,
   platformParameterName,
   toolingBaselineStackSetName,
   workloadBaselineStackSetName,
@@ -409,19 +412,134 @@ export function toolingBaselineTemplate(): Record<string, any> {
 }
 
 /**
+ * Every team account: the one VPC (isolated subnets, free S3 gateway endpoint, no internet or NAT gateway), its IDs as
+ * platform parameters, and the launch role of the lz-vpc-endpoints catalog product.
+ */
+export function networkBaselineTemplate(): Record<string, any> {
+  const resources: Record<string, any> = {
+    Vpc: {
+      Type: 'AWS::EC2::VPC',
+      Properties: {
+        CidrBlock: ACCOUNT_NETWORK.cidr,
+        EnableDnsHostnames: true,
+        EnableDnsSupport: true,
+        Tags: [{ Key: 'Name', Value: 'lz-vpc' }],
+      },
+    },
+    RouteTable: { Type: 'AWS::EC2::RouteTable', Properties: { VpcId: { Ref: 'Vpc' }, Tags: [{ Key: 'Name', Value: 'lz-isolated' }] } },
+    S3Endpoint: {
+      Type: 'AWS::EC2::VPCEndpoint',
+      Properties: {
+        VpcId: { Ref: 'Vpc' },
+        VpcEndpointType: 'Gateway',
+        ServiceName: sub('com.amazonaws.${AWS::Region}.s3'),
+        RouteTableIds: [{ Ref: 'RouteTable' }],
+      },
+    },
+  };
+  const subnetIds = ACCOUNT_NETWORK.subnets.map(({ availabilityZoneId, cidr }, i) => {
+    resources[`Subnet${i}`] = {
+      Type: 'AWS::EC2::Subnet',
+      Properties: {
+        VpcId: { Ref: 'Vpc' },
+        AvailabilityZoneId: availabilityZoneId,
+        CidrBlock: cidr,
+        Tags: [{ Key: 'Name', Value: `lz-isolated-${availabilityZoneId}` }],
+      },
+    };
+    resources[`Subnet${i}RouteTable`] = {
+      Type: 'AWS::EC2::SubnetRouteTableAssociation',
+      Properties: { SubnetId: { Ref: `Subnet${i}` }, RouteTableId: { Ref: 'RouteTable' } },
+    };
+    return { Ref: `Subnet${i}` };
+  });
+  const parameter = (name: string, value: unknown, description: string) => ({
+    Type: 'AWS::SSM::Parameter',
+    Properties: { Name: platformParameterName(`network/${name}`), Type: 'String', Value: value, Description: description },
+  });
+  resources.VpcIdParameter = parameter('vpc-id', { Ref: 'Vpc' }, 'Landing zone: the account VPC');
+  resources.VpcCidrParameter = parameter('vpc-cidr', { 'Fn::GetAtt': ['Vpc', 'CidrBlock'] }, 'Landing zone: CIDR of the account VPC');
+  resources.SubnetIdsParameter = parameter('subnet-ids', { 'Fn::Join': [',', subnetIds] }, 'Landing zone: isolated subnets of the account VPC, comma-separated');
+
+  resources.EndpointsLaunchRole = {
+    Type: 'AWS::IAM::Role',
+    Properties: {
+      RoleName: ENDPOINTS_LAUNCH_ROLE_NAME,
+      Description: 'Landing zone: Service Catalog provisions lz-vpc-endpoints with this role',
+      PermissionsBoundary: boundaryArn,
+      AssumeRolePolicyDocument: {
+        Version: '2012-10-17',
+        Statement: [
+          {
+            Effect: 'Allow',
+            Principal: { Service: 'servicecatalog.amazonaws.com' },
+            Action: 'sts:AssumeRole',
+            Condition: {
+              StringEquals: { 'aws:SourceAccount': { Ref: 'AWS::AccountId' } },
+              ArnLike: { 'aws:SourceArn': regionalArn('servicecatalog', '*') },
+            },
+          },
+        ],
+      },
+      Policies: [
+        {
+          PolicyName: 'provision-vpc-endpoints',
+          PolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [
+              ...CATALOG_LAUNCH_STATEMENTS.filter((s) => ['ManageProductStacks', 'ValidateTemplates', 'ReadProductTemplates', 'ReadPlatformParameters'].includes(s.Sid)),
+              // EC2 endpoint and security group actions have no useful resource scoping by VPC for CreateVpcEndpoint.
+              {
+                Sid: 'ManageEndpoints',
+                Effect: 'Allow',
+                Action: [
+                  'ec2:CreateVpcEndpoint',
+                  'ec2:ModifyVpcEndpoint',
+                  'ec2:DeleteVpcEndpoints',
+                  'ec2:CreateSecurityGroup',
+                  'ec2:DeleteSecurityGroup',
+                  'ec2:AuthorizeSecurityGroupIngress',
+                  'ec2:AuthorizeSecurityGroupEgress',
+                  'ec2:RevokeSecurityGroupIngress',
+                  'ec2:RevokeSecurityGroupEgress',
+                  'ec2:CreateTags',
+                  'ec2:DeleteTags',
+                  'ec2:Describe*',
+                  // Private DNS for interface endpoints.
+                  'route53:AssociateVPCWithHostedZone',
+                ],
+                Resource: '*',
+              },
+            ],
+          },
+        },
+      ],
+    },
+  };
+  return {
+    AWSTemplateFormatVersion: '2010-09-09',
+    Description: `Landing zone network: the account VPC, ${PLATFORM_PARAMETER_PREFIX}/network/* parameters and ${ENDPOINTS_LAUNCH_ROLE_NAME}`,
+    Resources: resources,
+  };
+}
+
+/**
  * One service-managed StackSet per team, targeting the team OU: every current and future team account gets
  * the CDK bootstrap (trusting only the team's tooling account for deployments) and the workload boundary.
- * A second StackSet per team adds what Service Catalog products need to the team's tooling OU.
+ * A second StackSet per team adds what Service Catalog products need to the team's tooling OU, and a third the
+ * account VPC.
  */
 export class WorkloadBaselineStack extends Stack {
   public readonly stackSets = new Map<string, CfnStackSet>();
   public readonly toolingStackSets = new Map<string, CfnStackSet>();
+  public readonly networkStackSets = new Map<string, CfnStackSet>();
 
   constructor(scope: Construct, id: string, props: WorkloadBaselineStackProps) {
     super(scope, id, props);
     const { config, ouIds, accountIds } = props;
     const templateBody = JSON.stringify(workloadBaselineTemplate());
     const toolingTemplateBody = JSON.stringify(toolingBaselineTemplate());
+    const networkTemplateBody = JSON.stringify(networkBaselineTemplate());
     const operationPreferences = {
       concurrencyMode: 'SOFT_FAILURE_TOLERANCE',
       maxConcurrentPercentage: 100,
@@ -476,6 +594,22 @@ export class WorkloadBaselineStack extends Stack {
       // The launch role references the boundary that the workload baseline creates.
       toolingStackSet.addResourceDependency(stackSet);
       this.toolingStackSets.set(team.name, toolingStackSet);
+
+      const networkStackSet = new CfnStackSet(this, `Network-${team.name}`, {
+        stackSetName: networkStackSetName(team.name),
+        description: `Landing zone: the account VPC and ${ENDPOINTS_LAUNCH_ROLE_NAME} for team ${team.name}`,
+        permissionModel: 'SERVICE_MANAGED',
+        autoDeployment: { enabled: true, retainStacksOnAccountRemoval: false },
+        capabilities: ['CAPABILITY_NAMED_IAM'],
+        managedExecution: { Active: true },
+        operationPreferences,
+        stackInstancesGroup: [
+          { deploymentTargets: { organizationalUnitIds: [ouId] }, regions: [config.homeRegion] },
+        ],
+        templateBody: networkTemplateBody,
+      });
+      networkStackSet.addResourceDependency(stackSet);
+      this.networkStackSets.set(team.name, networkStackSet);
     }
   }
 }

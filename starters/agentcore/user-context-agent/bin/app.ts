@@ -6,7 +6,7 @@ import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-import { AgentGateway, AgentNetwork, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
+import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
 
 // P2 interactive agent with user context. A signed-in user calls the users gateway with a user-client token; its
 // interceptor exchanges that for a tools-audience token, which the agent forwards to the user-tools gateway. That
@@ -126,7 +126,6 @@ userTools.permitScope('record-readers', 'records', ['get_my_records'], TOOLS_API
 const runtime = new AgentRuntime(stack, 'Agent', {
   runtimeName: NAME.replace(/-/g, '_'),
   codePath: join(__dirname, '..', 'agent'),
-  network: new AgentNetwork(stack, 'Network'),
   models: [MODEL_ID],
   environmentVariables: { USER_TOOLS_GATEWAY_URL: userTools.url, USER_TOKEN_HEADER, MODEL_ID },
   allowlistedHeaders: [USER_TOKEN_HEADER],
