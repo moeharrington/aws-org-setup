@@ -55,7 +55,7 @@ Library upgrades and pattern changes require developer effort. New components, d
 | The tooling pipeline artifact bucket expires objects after seven days; the reviewed app has no workload VPC stack. | Give released seed/library/application artifacts an explicit retention location and provide or import real approved network resources. Do not hide either prerequisite behind placeholder bucket/subnet IDs. |
 | [`lib/security-baseline-stack.ts`](../lib/security-baseline-stack.ts) records CloudTrail management events. | Configure AgentCore invocation/policy telemetry explicitly; the existing trail is not a complete tool-call audit. Existing short PoC retention needs a separate production decision. |
 | [`docs/identity-center-users.md`](identity-center-users.md): workforce users are in the Identity Center directory, defined in config. | Agent end users are a separate Cognito user pool. Workforce sign-in does not establish agent OBO or RAR support. |
-| [`test/unit/service-catalog.test.ts`](../test/unit/service-catalog.test.ts) assumes exactly two products; existing E2E tests exercise real accounts. | Extend assertions deliberately and add isolated AgentCore fixtures. Live tests must be separately invoked and scoped. |
+| [`test/unit/pre-deploy.test.ts`](test/unit/pre-deploy.test.ts) guards only what live tests can't catch in time (irreversible settings, upstream drift, size limits, config logic, locked snapshots); existing E2E tests exercise real accounts. | Add AgentCore e2e fixtures; live tests must be separately invoked and scoped. |
 
 No dependencies were installed and no AWS resources were changed while preparing this plan. Confirm the locked CDK/API versions during implementation; current online documentation can describe properties absent from the lockfile.
 
@@ -207,7 +207,7 @@ Proposed locations; keep the root app's current purpose and update TypeScript/pa
 | `lib/catalog/agentcore-pipeline-product.ts` | AgentCore-specific packaging/validation/release profile. Reuse helpers without changing released `lz-pipeline` v1 behavior. |
 | `lib/service-catalog-stack.ts` and `product-stack-snapshots/` | Register new locked product versions, descriptions, associations, and launch constraints. Extend catalog tests while retaining assertions for existing products. |
 | `lib/security-baseline-stack.ts` or new member-account telemetry stack | AgentCore change alerts and workload telemetry forwarding. Add explicit member-account routing where needed; management-account EventBridge rules do not automatically receive every member event. |
-| `test/unit/agentcore-*.test.ts` | Policy/configuration, construct, catalog, and pipeline assertions consistent with `node:test` and CDK assertions. |
+| `test/unit/agentcore-*.test.ts` | Only logic the e2e suite can't reach cheaply. |
 | `test/integration/agentcore-*.test.ts`, `test/e2e/agentcore-*.test.ts` | Opt-in live control and user/application flow tests with dedicated fixtures and cleanup. |
 | `docs/agentcore/` and `README.md` | Adoption, identity setup, supported profiles, advisory boundaries, release/upgrade instructions, and operational procedures. |
 
@@ -268,36 +268,27 @@ Keep the existing optional team check stages unchanged for generic workloads. Ag
 - [x] Spike organization Config rules in team-a-dev before building them: whether the AgentCore types (Runtime, Gateway, GatewayTarget, Policy) are recordable and which configuration item IDs and fields they carry (otherwise a periodic rule lists them through the API); whether a change-triggered custom Lambda rule works with a DAILY recorder; whether an on-demand evaluation re-evaluates every resource and can be started from a member account; the recorder's service-linked-role path; cost per scan; and where delivery goes (`config/` prefix in lz-logs or a bucket per account). (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#phase-1-aws-config-spike-team-a-dev-2026-12-02): all four types are recorded with the fields the checks need, except the Runtime resource policy; AC-01 and AC-02 are Guard rules, AC-03 and AC-06 custom Lambda rules; the organization rule deploys only to included accounts and the admin can start it from the member; recording is continuous at about $0.02 per scan; delivery goes to lz-logs `config/` through one `aws:SourceOrgID` statement.)
 - [x] Add opt-in configuration, the shared construct package, and account prerequisites: trusted access for `config-multiaccountsetup.amazonaws.com`, and in each enabled account the Config service-linked role, then a recorder (`INCLUSION_BY_RESOURCE_TYPES` for the four AgentCore types, CONTINUOUS, no `AWS::Lambda::Function`), delivery channel to the management Config bucket `lz-config-<account>-<region>` (one `aws:SourceOrgID` statement in its bucket policy; prove the cross-account write), and `lz-config-evaluator` role. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#phase-1-account-prerequisites-2026-12-02).)
 - [x] Add the organization Config rules from the management account and `npm run scan:agentcore`: `lz-admin` assumes `OrganizationAccountAccessRole` in each enabled account, calls `StartConfigRulesEvaluation` on the `OrgConfigRule-*` rules, and prints NON_COMPLIANT resources (no aggregator; list resources with `list-discovered-resources`, not the counts API). Guard rules: AC-01 `CUSTOM_JWT` gateway without allowed clients or audience; AC-02 Policy in `LOG_ONLY`, excluding dev accounts. Custom Lambda rules (prove the management Lambda and member role path): AC-06 Runtime subnet with a route to an internet or NAT gateway; AC-03 tool Lambda behind a gateway target with resource-policy statements or invocable by roles other than the gateway role (administrator and platform roles reported separately); AC-03 Runtime without a gateway-only resource policy. Management deploys need approval. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#phase-1-organization-config-rules-2026-12-02).)
-- [ ] Add AC-01–AC-11 enforcement/configuration appropriate to P1 and P2: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), `lz-config-*` in the protected role patterns, and construct defaults. Implement only the adapters exercised by the reference applications.
-- [ ] Build P1's Lambda tool and P2's two-user read example together, including application ownership checks.
-- [ ] Exercise the proposed SCPs/boundaries against an enabled pilot environment, ordinary team roles, and the team pipeline, and run the scan against deliberately non-compliant fixtures.
+### Pass 1 End to end: P1–P3 from the catalog to prd
 
-**Exit:** allowed traffic works; unauthorized calls, changed user context, and direct invocations without a grant fail; control changes covered by an SCP key are denied, and the scan reports each Config check's fixture. Teams can still deploy unrelated compliant applications using existing products.
+Breadth first: every piece exists and works on the happy path plus the key denials. Iterate in team-a-dev with direct deploys; one e2e suite is the test.
 
-### Phase 2 Library release, seeding, and delivery product
+- [ ] Library: extract the probe's Runtime (VPC isolated, gateway-only resource policy), gateways (IAM and JWT), Lambda tool binding, and policy engine (ENFORCE outside dev) into `@lz/agentcore-constructs` with compliant defaults. Only what P1–P3 use.
+- [ ] Starters P1 (Lambda tool), P2 (two-user read, ownership check in the tool) and P3 (SNS trigger, ticket example) on the library, deployed to team-a-dev.
+- [ ] Controls: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), and `lz-config-*` in the protected role patterns. One management deploy.
+- [ ] Catalog: package the library (`npm pack` in `vendor/`) and starters, add the AgentCore starter product (seeded, retained repository) and the ZIP packaging profile; in the same version bump move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs) (typed `CfnPipeline` for the conditional stages; stable logical IDs and retained resources); snapshot; update team-a's provisioned products.
+- [ ] Provision P1–P3 as Deployer and promote each through the team pipeline to stg and prd.
+- [ ] `npm run verify:agentcore:e2e`: per pattern, the allowed call works; direct Runtime and tool calls, user A reading B's records, and one SCP-covered change fail; the scan flags one non-compliant fixture. It replaces the Phase 0 probe suites (`verify:agentcore:{probe,pilot,guardrails,identity,invocation}`), which are deleted with the probe stack.
 
-- [ ] Package and version the library/starters, add the AgentCore catalog products, and snapshot released templates.
-- [ ] In the same version bump, move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs): the `BuildLogs` log group, deploy projects, trigger rule, and repository become L2s; the raw pipeline `CfnResource` becomes a typed `CfnPipeline` (its conditional stages rule out the L2). Keep logical IDs and retained resources stable, and update team-a's provisioned products.
-- [ ] Add the ZIP packaging/release profile, mandatory pipeline validation, and appropriately scoped authenticated integration tests.
-- [ ] Provision the P1/P2 products as a normal Deployer and follow the generated instructions from a fresh repository.
-- [ ] Demonstrate deployment, failed-check blocking, stage approvals, promotion integrity, upgrade instructions, and termination/retention behavior.
+**Exit:** P1–P3 provisioned from the catalog run in prd through the pipeline, and the e2e suite passes.
 
-**Exit:** no local paths to this checkout, uncommitted dependencies, platform-admin credentials, manual post-deployment resource creation, or hidden console configuration are needed beyond declared IdP/external setup. Required advisory decisions remain manual and explicit.
+### Pass 2 Harden
 
-### Phase 3 Event-driven pattern
-
-- [ ] Add P3 using the published library and delivery profile, with SNS input and the bounded ticket example.
-- [ ] Implement input validation, idempotency, status, DLQ, and replay procedures.
-- [ ] Demonstrate application authority, disallowed-tool denial, failure recovery, and duplicate-event behavior.
-
-**Exit:** a fresh P3 catalog product completes its event-to-result example within the supported permission/network profile.
-
-### Phase 4 Operational release and wider adoption
-
-- [ ] Publish compatibility/migration information and reconcile existing pilot resources before enforcing new organization-wide denies.
-- [ ] Exercise disable/revoke, rollback, incident diagnosis, secret rotation, dependency updates, and data deletion/retention.
-- [ ] Confirm production log/evidence retention and budget approvals; existing tiny PoC budgets are not production sizing.
-- [ ] Run a bounded first adoption with baseline and pattern owners sharing the same acceptance evidence.
+- [ ] Failure paths from [section 10](#10-tests-and-evidence-required): expired or wrong-audience tokens, forged context, unauthorized tools, malformed input; added to the e2e suite.
+- [ ] P3 input validation, idempotency, status, DLQ and replay; duplicate events don't duplicate effects.
+- [ ] Pipeline: mandatory validation outside team source, failed-check blocking, promotion integrity (same artifact hash in every stage).
+- [ ] Catalog lifecycle: updates preserve team commits, upgrade instructions, termination and retention.
+- [ ] Telemetry: change alerts, redaction, guardrail behavior on the configured fields.
+- [ ] Operations: compatibility and migration notes, disable/revoke, rollback, secret rotation, dependency updates, data retention, production retention and budgets, and a bounded first adoption.
 
 **Exit:** owners accept support and migration responsibilities and the supported scope is accurately represented in the catalog.
 
@@ -322,7 +313,7 @@ Do not substitute snapshots for runtime authorization evidence. Use synthesis te
 | Event processing | Malformed/unauthorized input, duplicate delivery, tool failures, timeouts, retry exhaustion, and DLQ replay have defined outcomes without duplicate effects. |
 | Catalog lifecycle | A fresh provision has usable code and pipeline; updates preserve user commits; terminate retains the repository and applies documented resource-retention rules. |
 
-Use the existing `node:test`/CDK test style. Add focused unit commands where useful. Once implementation exists, run `npm run typecheck`, `npm test`, and the relevant synth checks; use synthetic account configuration for offline synthesis. Package/starter checks must run in their own build boundaries as well as from the root.
+Pass 1 covers the happy path and key denials with one e2e suite; the table is Pass 2's target. Add unit tests only for logic the e2e suite can't reach cheaply (for example policy parsing), not template assertions that synthesis or e2e already prove. Run `npm run typecheck`, `npm test`, and synthesis before deploying.
 
 Live tests belong behind explicit commands such as `verify:agentcore:pilot` and `verify:agentcore:catalog`; these names are proposed, not existing scripts. Existing `verify:*` commands can create/delete resources and some promote fixtures to stg/prd. Do not use `verify:all` as an unexamined smoke test. Scope live changes and cleanup to the selected fixture accounts/resources and make their effects clear before execution.
 

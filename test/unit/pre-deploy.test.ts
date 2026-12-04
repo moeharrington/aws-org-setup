@@ -1,0 +1,153 @@
+// Checks that must pass before a deploy: irreversible settings, upstream drift, size limits and config logic.
+// Deployed behavior is covered by the live suites in test/integration, test/e2e and the verify:agentcore:* commands.
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, test } from 'node:test';
+import { App } from 'aws-cdk-lib';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
+import { parse as parseYaml } from 'yaml';
+import { agentCoreConfig } from '../../config/agentcore';
+import { CDK_QUALIFIER, accountAssignments, landingZoneConfig } from '../../config/landing-zone';
+import { CHECKS } from '../../lib/agentcore-evaluator/handler';
+import { PERMISSION_SETS } from '../../lib/identity-center-stack';
+import { buildLandingZone } from '../../lib/landing-zone';
+import { CATALOG_PRODUCTS, PRODUCT_SNAPSHOT_DIRECTORY } from '../../lib/service-catalog-stack';
+import { CICD_ONLY_PERMISSION_SETS } from '../../lib/service-control-policies-stack';
+import { CDK_BOOTSTRAP_TEMPLATE_PATH } from '../../lib/workload-baseline-stack';
+
+// Same feature flags and bootstrap qualifier as `cdk synth`.
+const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
+const build = (agentCore?: Parameters<typeof buildLandingZone>[2]) => buildLandingZone(new App({ context }), landingZoneConfig, agentCore);
+const stacks = build(agentCoreConfig);
+const resources = (stack: keyof typeof stacks, type: string) => Object.values(Template.fromStack(stacks[stack]!).findResources(type)) as any[];
+
+test('every stack synthesizes without errors or warnings, with the "lz" bootstrap qualifier', () => {
+  assert.equal(CDK_QUALIFIER, context['@aws-cdk/core:bootstrapQualifier']);
+  for (const stack of Object.values(stacks)) {
+    Annotations.fromStack(stack).hasNoError('*', Match.anyValue());
+    Annotations.fromStack(stack).hasNoWarning('*', Match.anyValue());
+    assert.equal(Template.fromStack(stack).toJSON().Parameters.BootstrapVersion.Default, '/cdk-bootstrap/lz/version', stack.stackName);
+  }
+});
+
+test('the organization, its OUs and accounts are never deleted or replaced, and settings are never undone', () => {
+  for (const type of ['AWS::Organizations::Organization', 'AWS::Organizations::OrganizationalUnit']) {
+    for (const r of resources('organization', type)) assert.equal(r.DeletionPolicy, 'Retain', type);
+  }
+  for (const account of resources('accounts', 'AWS::Organizations::Account')) {
+    assert.equal(account.DeletionPolicy, 'Retain');
+    assert.equal(account.UpdateReplacePolicy, 'Retain');
+  }
+  for (const { Properties: p } of resources('organizationServices', 'Custom::AWS')) {
+    assert.equal(p.Delete, undefined);
+    assert.equal(p.Update, undefined);
+  }
+});
+
+test('the bootstrap StackSet is the CDK CLI template plus only the workload boundary', () => {
+  const upstreamYaml = readFileSync('node_modules/aws-cdk/lib/api/bootstrap/bootstrap-template.yaml', 'utf8');
+  assert.equal(readFileSync(CDK_BOOTSTRAP_TEMPLATE_PATH, 'utf8'), upstreamYaml, 'vendored template is out of date');
+  const upstream = parseYaml(upstreamYaml);
+  const stackSet = resources('workloadBaseline', 'AWS::CloudFormation::StackSet').find((r) => r.Properties.StackSetName === 'lz-team-a-workload-baseline');
+  const body = JSON.parse(stackSet.Properties.TemplateBody);
+  const { WorkloadBoundary, ...rest } = body.Resources;
+  assert.ok(WorkloadBoundary);
+  const { DependsOn, ...execRole } = rest.CloudFormationExecutionRole;
+  assert.deepEqual(DependsOn, ['WorkloadBoundary']);
+  assert.deepEqual({ ...rest, CloudFormationExecutionRole: execRole }, upstream.Resources);
+  assert.deepEqual(body.Parameters, upstream.Parameters);
+});
+
+test('StackSet templates and SCPs fit their size limits', () => {
+  for (const stack of ['workloadBaseline', 'agentCoreBaseline'] as const) {
+    for (const { Properties: p } of resources(stack, 'AWS::CloudFormation::StackSet')) {
+      assert.ok(Buffer.byteLength(p.TemplateBody) <= 51_200, p.StackSetName);
+    }
+  }
+  for (const { Properties: p } of resources('serviceControlPolicies', 'AWS::Organizations::Policy')) {
+    assert.ok(JSON.stringify(p.Content, null, 2).length <= 10_240, p.Name);
+  }
+});
+
+// Contract behind lz-cicd-only: an SCP can't say "read-only", so the permission sets allowed there must be.
+test('Viewer and Deployer only read, operate pipelines, push code, use CDK roles (which lz-cicd-only denies) or catalog products', () => {
+  const read = /^[a-z0-9-]+:(Describe|Get|List|BatchGet|Scan|Search|View)[A-Za-z]*\*?$/;
+  const reviewedOperations = new Set([
+    'logs:FilterLogEvents',
+    'logs:StartQuery',
+    'logs:StopQuery',
+    'codepipeline:StartPipelineExecution',
+    'codepipeline:StopPipelineExecution',
+    'codepipeline:RetryStageExecution',
+    'codepipeline:PutApprovalResult',
+    'cloudformation:DetectStackDrift',
+    'cloudformation:DetectStackResourceDrift',
+    'cloudformation:CancelUpdateStack',
+    'codecommit:GitPull',
+    'codecommit:GitPush',
+    'sts:AssumeRole',
+    'sts:TagSession',
+    // Products run with the launch role; the portfolio decides which products exist.
+    'servicecatalog:ProvisionProduct',
+    'servicecatalog:UpdateProvisionedProduct',
+    'servicecatalog:TerminateProvisionedProduct',
+  ]);
+  for (const name of CICD_ONLY_PERMISSION_SETS) {
+    const definition = PERMISSION_SETS[name];
+    assert.deepEqual(
+      definition.managedPolicies,
+      ['arn:aws:iam::aws:policy/job-function/ViewOnlyAccess', 'arn:aws:iam::aws:policy/AWSBillingReadOnlyAccess'],
+      name,
+    );
+    assert.equal(definition.permissionsBoundary, undefined, name);
+    for (const s of (definition.inlineStatements ?? []) as any[]) {
+      assert.equal(s.Effect, 'Allow');
+      for (const action of [s.Action].flat()) assert.ok(read.test(action) || reviewedOperations.has(action), `${name}: ${action}`);
+    }
+  }
+});
+
+describe('config validation', () => {
+  const withAccess = (access: Record<string, any>) => ({
+    ...landingZoneConfig,
+    identityCenter: {
+      ...landingZoneConfig.identityCenter,
+      users: [{ userName: 'u', displayName: 'u', givenName: 'u', familyName: 'u', email: 'u@example.com', access }],
+    },
+  });
+
+  test('account assignments: PlatformAdmin only in management, DevPowerUser only in dev, known accounts only', () => {
+    assert.throws(() => accountAssignments(withAccess({ 'team-a-prd': ['PlatformAdmin'] })), /PlatformAdmin is not allowed/);
+    assert.throws(() => accountAssignments(withAccess({ management: ['Deployer'] })), /Deployer is not allowed/);
+    assert.throws(() => accountAssignments(withAccess({ 'team-b-dev': ['Viewer'] })), /unknown account/);
+    assert.equal(accountAssignments(withAccess({ 'team-a-dev': ['DevPowerUser'] })).length, 1);
+    for (const account of ['team-a-stg', 'team-a-prd', 'team-a-tooling', 'management']) {
+      assert.throws(() => accountAssignments(withAccess({ [account]: ['DevPowerUser'] })), /DevPowerUser is not allowed/, account);
+    }
+  });
+
+  test('AgentCore stacks exist only for configured environments of landing-zone accounts', () => {
+    const none = build();
+    assert.equal(none.agentCoreBaseline, undefined);
+    assert.equal(none.agentCoreCompliance, undefined);
+    assert.equal(build({ teams: [{ name: 'team-a', environments: [] }] }).agentCoreBaseline, undefined);
+    assert.throws(() => build({ teams: [{ name: 'team-b', environments: ['dev'] }] }), /no team-b-dev account/);
+  });
+
+  test('every evaluator rule names a check the evaluator implements', () => {
+    for (const { Properties: p } of resources('agentCoreCompliance', 'AWS::Config::OrganizationConfigRule')) {
+      const metadata = p.OrganizationCustomRuleMetadata;
+      if (metadata) assert.ok(CHECKS[JSON.parse(metadata.InputParameters).check], p.OrganizationConfigRuleName);
+    }
+  });
+});
+
+test('locked catalog product versions have snapshots without synthesis metadata', () => {
+  for (const key of Object.keys(CATALOG_PRODUCTS) as (keyof typeof CATALOG_PRODUCTS)[]) {
+    const suffix = `.${stacks.serviceCatalog.productStacks[key].artifactId}.${CATALOG_PRODUCTS[key].version}.product.template.json`;
+    const [file] = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY).filter((f) => f.endsWith(suffix));
+    assert.ok(file, `snapshot for ${key}`);
+    assert.doesNotMatch(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, file), 'utf8'), /aws:cdk:path|CDKMetadata/, key);
+  }
+});
