@@ -254,6 +254,18 @@ the team-a dev, stg and prd OUs. `lz-agentcore-config-role` creates `AWSServiceR
   `inventory_guardrail`). Deliberately non-compliant fixtures are a later box.
 - A Runtime without a resource policy, such as one using only JWT inbound auth, is NON_COMPLIANT under AC-03.
 
+## Pass 1 (2026-12-04)
+
+`@lz/agentcore-constructs`: `AgentNetwork` (isolated subnets, S3/Logs/Bedrock/Gateway endpoints), `AgentGateway`
+(policy engine always ENFORCE, `permitRoles`/`permitScope`, Lambda and Runtime targets, week-long logs) and
+`AgentRuntime` (VPC mode, gateway-only resource policy built from `allowGateway`). Starters `governed-mcp`,
+`user-context-agent` and `event-driven-agent` deployed to team-a-dev as Deployer; `npm run verify:agentcore:e2e`
+passed 10/10.
+
+- AgentCore policy names are unique in the account, not per engine: the construct prefixes them with the gateway name.
+- The first call to a new VPC Runtime took about 2 minutes; later calls take seconds.
+- Starters still lack the `cdk init` feature flags and their own `package.json`; both come with catalog packaging.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

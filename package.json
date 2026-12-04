@@ -28,6 +28,7 @@
     "verify:agentcore:guardrails": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/guardrails.test.ts",
     "verify:agentcore:identity": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/identity.test.ts",
     "verify:agentcore:invocation": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/agentcore-probe/invocation.test.ts",
+    "verify:agentcore:e2e": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx --test --test-concurrency=1 test/e2e/agentcore.test.ts",
     "scan:agentcore": "AWS_PROFILE=${AWS_PROFILE:-lz-admin} node --import tsx scripts/scan-agentcore.ts"
   },
   "dependencies": {

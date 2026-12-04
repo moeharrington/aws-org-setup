@@ -273,7 +273,7 @@ Keep the existing optional team check stages unchanged for generic workloads. Ag
 Breadth first: every piece exists and works on the happy path plus the key denials. Iterate in team-a-dev with direct deploys; one e2e suite is the test.
 
 - [ ] Library: extract the probe's Runtime (VPC isolated, gateway-only resource policy), gateways (IAM and JWT), Lambda tool binding, and policy engine (ENFORCE outside dev) into `@lz/agentcore-constructs` with compliant defaults. Only what P1–P3 use.
-- [ ] Starters P1 (Lambda tool), P2 (two-user read, ownership check in the tool) and P3 (SNS trigger, ticket example) on the library, deployed to team-a-dev.
+- [x] Starters P1 (Lambda tool), P2 (two-user read, ownership check in the tool) and P3 (SNS trigger, ticket example) on the library, deployed to team-a-dev. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#pass-1-2026-12-04).)
 - [ ] Controls: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), and `lz-config-*` in the protected role patterns. One management deploy.
 - [ ] Catalog: package the library (`npm pack` in `vendor/`) and starters, add the AgentCore starter product (seeded, retained repository) and the ZIP packaging profile; in the same version bump move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs) (typed `CfnPipeline` for the conditional stages; stable logical IDs and retained resources); snapshot; update team-a's provisioned products.
 - [ ] Provision P1–P3 as Deployer and promote each through the team pipeline to stg and prd.

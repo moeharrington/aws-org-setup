@@ -15,6 +15,6 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["bin/**/*.ts", "lib/**/*.ts", "config/**/*.ts", "scripts/**/*.ts", "test/**/*.ts", "packages/*/src/**/*.ts"],
+  "include": ["bin/**/*.ts", "lib/**/*.ts", "config/**/*.ts", "scripts/**/*.ts", "test/**/*.ts", "packages/*/src/**/*.ts", "starters/**/*.ts"],
   "exclude": ["**/node_modules", "**/cdk.out"]
 }
