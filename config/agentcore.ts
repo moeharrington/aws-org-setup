@@ -40,6 +40,13 @@ export const CONFIG_EVALUATOR_FUNCTION_ROLE_NAME = 'lz-config-evaluator-function
 
 export const CONFIG_SERVICE_ROLE_STACK_SET_NAME = 'lz-agentcore-config-role';
 export const AGENTCORE_BASELINE_STACK_SET_NAME = 'lz-agentcore-baseline';
+/** Organization rule names start with this; in member accounts they appear as `OrgConfigRule-<name>-<suffix>`. */
+export const AGENTCORE_RULE_PREFIX = 'lz-agentcore-';
+
+/** Account names of the enabled environments, e.g. "team-a-dev". */
+export function agentCoreAccountNames(agentCore: AgentCoreConfig): string[] {
+  return agentCore.teams.flatMap((team) => team.environments.map((env) => `${team.name}-${env}`));
+}
 
 /** OU paths of the enabled environments, e.g. "Workloads/team-a/dev"; each must exist in the landing zone. */
 export function agentCoreOuPaths(agentCore: AgentCoreConfig, config: LandingZoneConfig): string[] {

@@ -46,6 +46,8 @@ export const CONFIG_EVALUATOR_STATEMENTS = [
     ],
     Resource: accountArn('bedrock-agentcore', '*'),
   },
+  // AC-03 Runtime: which roles are gateway roles. ListGateways has no resource type.
+  { Sid: 'ListGateways', Effect: 'Allow', Action: 'bedrock-agentcore:ListGateways', Resource: '*' },
   { Sid: 'ReadToolFunctionPolicies', Effect: 'Allow', Action: 'lambda:GetPolicy', Resource: accountArn('lambda', 'function:*') },
   { Sid: 'ReadRuntimeRoutes', Effect: 'Allow', Action: ['ec2:DescribeRouteTables', 'ec2:DescribeSubnets'], Resource: '*' },
   { Sid: 'ListRoles', Effect: 'Allow', Action: 'iam:ListRoles', Resource: '*' },

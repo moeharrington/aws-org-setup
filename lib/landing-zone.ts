@@ -3,6 +3,7 @@ import type { AgentCoreConfig } from '../config/agentcore';
 import type { LandingZoneConfig } from '../config/landing-zone';
 import { AccountsStack } from './accounts-stack';
 import { AgentCoreBaselineStack } from './agentcore-baseline-stack';
+import { AgentCoreComplianceStack } from './agentcore-compliance-stack';
 import { CostAlertsStack } from './cost-alerts-stack';
 import { IdentityCenterAccessStack, IdentityCenterStack } from './identity-center-stack';
 import { OrganizationServicesStack } from './organization-services-stack';
@@ -112,6 +113,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
 
   // Opt-in: no AgentCore prerequisites anywhere unless environments are configured.
   let agentCoreBaseline: AgentCoreBaselineStack | undefined;
+  let agentCoreCompliance: AgentCoreComplianceStack | undefined;
   if (agentCore?.teams.some((team) => team.environments.length > 0)) {
     agentCoreBaseline = new AgentCoreBaselineStack(app, 'lz-agentcore-baseline', {
       env,
@@ -125,6 +127,17 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     });
     // Service-managed StackSets need StackSets trusted access.
     agentCoreBaseline.addStackDependency(organizationServices);
+
+    agentCoreCompliance = new AgentCoreComplianceStack(app, 'lz-agentcore-compliance', {
+      env,
+      tags,
+      config,
+      agentCore,
+      accountIds: accounts.accountIds,
+      description: 'Landing zone: AWS Config organization rules for AgentCore and their evaluator Lambda',
+    });
+    // The rules need the member recorders, and the custom rules the member evaluator role.
+    agentCoreCompliance.addStackDependency(agentCoreBaseline);
   }
 
   return {
@@ -139,5 +152,6 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     serviceControlPolicies,
     serviceCatalog,
     ...(agentCoreBaseline && { agentCoreBaseline }),
+    ...(agentCoreCompliance && { agentCoreCompliance }),
   };
 }

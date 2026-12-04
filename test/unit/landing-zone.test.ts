@@ -19,6 +19,7 @@ import {
   organizationalUnitPaths,
 } from '../../config/landing-zone';
 import { memberAccountBudgetName } from '../../lib/accounts-stack';
+import { CHECKS } from '../../lib/agentcore-evaluator/handler';
 import { PERMISSION_SETS } from '../../lib/identity-center-stack';
 import { buildLandingZone } from '../../lib/landing-zone';
 import { ROOT_ACCESS_FEATURES, TRUSTED_SERVICE_PRINCIPALS } from '../../lib/organization-services-stack';
@@ -942,6 +943,117 @@ describe('lz-agentcore-baseline', () => {
     const deps = stack.dependencies.map((s) => s.stackName).sort();
     assert.deepEqual(deps, ['lz-organization', 'lz-organization-services']);
     assert.equal(stack.terminationProtection, true);
+  });
+});
+
+describe('lz-agentcore-compliance', () => {
+  const stack = stacks.agentCoreCompliance!;
+  const template = Template.fromStack(stack);
+  const rules = Object.values(template.findResources('AWS::Config::OrganizationConfigRule')).map((r) => r.Properties);
+  const rule = (name: string) => rules.find((r) => r.OrganizationConfigRuleName === name)!;
+  const [[functionId, fn]] = Object.entries(template.findResources('AWS::Lambda::Function'));
+  // Account references resolve to lz-accounts outputs; name them by environment.
+  const accountEnv = (ref: any) => ref['Fn::GetStackOutput']?.OutputName.match(/^PublishOutputFnGetAttAccountteama([a-z]+)AccountId/)?.[1];
+  const excludedEnvs = (r: any) => r.ExcludedAccounts.map((a: any) => (a === landingZoneConfig.managementAccountId ? 'management' : accountEnv(a)));
+  const triggers = ['ConfigurationItemChangeNotification', 'OversizedConfigurationItemChangeNotification'];
+
+  test('five organization rules, excluding management and accounts without AgentCore; AC-02 also excludes dev', () => {
+    assert.deepEqual(rules.map((r) => r.OrganizationConfigRuleName).sort(), [
+      'lz-agentcore-ac01-jwt-callers',
+      'lz-agentcore-ac02-policy-enforced',
+      'lz-agentcore-ac03-runtime-gateway-only',
+      'lz-agentcore-ac03-tool-invokers',
+      'lz-agentcore-ac06-runtime-egress',
+    ]);
+    for (const r of rules) {
+      const expected = r.OrganizationConfigRuleName === 'lz-agentcore-ac02-policy-enforced' ? ['management', 'tooling', 'dev'] : ['management', 'tooling'];
+      assert.deepEqual(excludedEnvs(r), expected, r.OrganizationConfigRuleName);
+    }
+  });
+
+  test('AC-01 and AC-02 are Guard rules on the change notifications, without debug logs', () => {
+    const scopes = { 'lz-agentcore-ac01-jwt-callers': 'Gateway', 'lz-agentcore-ac02-policy-enforced': 'Policy' };
+    for (const [name, type] of Object.entries(scopes)) {
+      const metadata = rule(name).OrganizationCustomPolicyRuleMetadata;
+      assert.equal(metadata.Runtime, 'guard-2.x.x');
+      assert.deepEqual(metadata.ResourceTypesScope, [`AWS::BedrockAgentCore::${type}`]);
+      assert.deepEqual(metadata.OrganizationConfigRuleTriggerTypes, triggers);
+      assert.equal(metadata.DebugLogDeliveryAccounts, undefined);
+      assert.match(metadata.PolicyText, new RegExp(`when resourceType == "AWS::BedrockAgentCore::${type}"`));
+    }
+    assert.match(rule('lz-agentcore-ac01-jwt-callers').OrganizationCustomPolicyRuleMetadata.PolicyText, /AllowedClients !empty OR/);
+    assert.match(rule('lz-agentcore-ac02-policy-enforced').OrganizationCustomPolicyRuleMetadata.PolicyText, /EnforcementMode != "LOG_ONLY"/);
+  });
+
+  test('AC-03 and AC-06 run an evaluator check that exists, after the invoke permissions', () => {
+    const scopes = {
+      'lz-agentcore-ac03-runtime-gateway-only': ['Runtime', 'runtime-gateway-only'],
+      'lz-agentcore-ac03-tool-invokers': ['GatewayTarget', 'tool-invokers'],
+      'lz-agentcore-ac06-runtime-egress': ['Runtime', 'runtime-egress'],
+    };
+    const permissionIds = Object.keys(template.findResources('AWS::Lambda::Permission'));
+    const ruleResources = template.findResources('AWS::Config::OrganizationConfigRule');
+    for (const [name, [type, check]] of Object.entries(scopes)) {
+      const metadata = rule(name).OrganizationCustomRuleMetadata;
+      assert.deepEqual(metadata.LambdaFunctionArn, { 'Fn::GetAtt': [functionId, 'Arn'] });
+      assert.deepEqual(metadata.ResourceTypesScope, [`AWS::BedrockAgentCore::${type}`]);
+      assert.deepEqual(metadata.OrganizationConfigRuleTriggerTypes, triggers);
+      assert.deepEqual(JSON.parse(metadata.InputParameters), { check });
+      assert.ok(CHECKS[check], check);
+      const [dependsOn] = Object.values(ruleResources).filter((r) => r.Properties.OrganizationConfigRuleName === name).map((r) => r.DependsOn);
+      for (const id of permissionIds) assert.ok(dependsOn.includes(id), `${name} after ${id}`);
+    }
+  });
+
+  test('only Config in each enabled account may invoke the evaluator', () => {
+    const permissions = Object.values(template.findResources('AWS::Lambda::Permission')).map((p) => p.Properties);
+    assert.deepEqual(permissions.map((p) => accountEnv(p.SourceAccount)).sort(), ['dev', 'prd', 'stg']);
+    for (const p of permissions) {
+      assert.equal(p.Principal, 'config.amazonaws.com');
+      assert.equal(p.Action, 'lambda:InvokeFunction');
+      assert.deepEqual(p.FunctionName, { 'Fn::GetAtt': [functionId, 'Arn'] });
+    }
+  });
+
+  test('the evaluator role is the one the member role trusts, and only assumes it and writes its logs', () => {
+    const [[roleId, role]] = Object.entries(template.findResources('AWS::IAM::Role'));
+    assert.equal(role.Properties.RoleName, 'lz-config-evaluator-function');
+    assert.deepEqual(role.Properties.AssumeRolePolicyDocument.Statement, [
+      { Action: 'sts:AssumeRole', Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' } },
+    ]);
+    assert.equal(role.Properties.ManagedPolicyArns, undefined);
+    assert.deepEqual(fn.Properties.Role, { 'Fn::GetAtt': [roleId, 'Arn'] });
+    const [policy] = Object.values(template.findResources('AWS::IAM::Policy'));
+    const [assume, logs] = policy.Properties.PolicyDocument.Statement;
+    assert.equal(policy.Properties.PolicyDocument.Statement.length, 2);
+    assert.equal(assume.Action, 'sts:AssumeRole');
+    assert.deepEqual(
+      assume.Resource.map((r: any) => {
+        const [prefix, account, suffix] = r['Fn::Join'][1];
+        return `${prefix}${accountEnv(account)}${suffix}`;
+      }).sort(),
+      ['arn:aws:iam::dev:role/lz-config-evaluator', 'arn:aws:iam::prd:role/lz-config-evaluator', 'arn:aws:iam::stg:role/lz-config-evaluator'],
+    );
+    assert.deepEqual(logs.Action, ['logs:CreateLogStream', 'logs:PutLogEvents']);
+  });
+
+  test('the evaluator is bundled Node.js 22 on arm64 with the platform role patterns, logging for a week', () => {
+    assert.equal(fn.Properties.Runtime, 'nodejs22.x');
+    assert.deepEqual(fn.Properties.Architectures, ['arm64']);
+    assert.deepEqual(fn.Properties.Environment.Variables, {
+      EVALUATOR_ROLE_NAME: 'lz-config-evaluator',
+      PLATFORM_ROLE_PATTERNS: JSON.stringify(['cdk-lz-*', 'OrganizationAccountAccessRole', 'aws-reserved/*', 'stacksets-exec-*', 'lz-catalog-*']),
+    });
+    const [[logGroupId, logGroup]] = Object.entries(template.findResources('AWS::Logs::LogGroup'));
+    assert.equal(logGroup.Properties.RetentionInDays, 7);
+    assert.equal(logGroup.DeletionPolicy, 'Delete');
+    assert.deepEqual(fn.Properties.LoggingConfig, { LogGroup: { Ref: logGroupId } });
+  });
+
+  test('exists with the baseline and deploys after it', () => {
+    const build = (agentCore?: Parameters<typeof buildLandingZone>[2]) => buildLandingZone(new App({ context }), landingZoneConfig, agentCore);
+    assert.equal(build().agentCoreCompliance, undefined);
+    assert.deepEqual(stack.dependencies.map((s) => s.stackName).sort(), ['lz-accounts', 'lz-agentcore-baseline']);
   });
 });
 

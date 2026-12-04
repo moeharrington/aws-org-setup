@@ -232,6 +232,28 @@ the team-a dev, stg and prd OUs. `lz-agentcore-config-role` creates `AWSServiceR
 - The failed stack rolled back cleanly (StackSets deleted); with termination protection it must be disabled before the
   stack can be deleted and recreated.
 
+## Phase 1 organization Config rules (2026-12-02)
+
+`lz-agentcore-compliance` (management): five organization rules, the evaluator Lambda (role
+`lz-config-evaluator-function`) and a `config.amazonaws.com` invoke permission per enabled account.
+`lz-agentcore-baseline` adds `bedrock-agentcore:ListGateways` to `lz-config-evaluator`.
+
+| Check | Result |
+| --- | --- |
+| Rollout | All five `CREATE_SUCCESSFUL`. AC-01, both AC-03 rules and AC-06 are in dev, stg and prd; AC-02 only in stg and prd. Management and tooling are excluded. |
+| Management Lambda, member role | Config in team-a-dev invoked the management evaluator, which assumed `lz-config-evaluator` and recorded results in the member: AC-06 COMPLIANT (no internet or NAT route from the probe's isolated subnet); AC-03 Runtime COMPLIANT (only the ingress and users gateway roles may invoke); AC-03 tools COMPLIANT for InventoryTool and RecordsTool, with `AWSReservedSSO_DevPowerUser` in the admin note, and NOT_APPLICABLE for the two Runtime targets. |
+| Scan | `npm run scan:agentcore` exit 0 (2026-12-04): dev AC-01 2, AC-03 Runtime 1, AC-03 tools 2, AC-06 1 compliant, none non-compliant; stg and prd have no AgentCore resources. |
+
+- IAM throttled `SimulatePrincipalPolicy` ("Rate exceeded" after 3 attempts) when two targets ran 5 parallel simulations
+  each. Serial calls with adaptive retries fixed it. A tool check costs about 1 s per role: 26 roles took 26 s, or 52 s
+  with two targets at once, within the 2-minute timeout.
+- Config doesn't store NOT_APPLICABLE results, and `LastSuccessfulEvaluationTime` moves with each result. The scan
+  treats a rule as done at its first result after the start, so a Lambda rule's counts can lag one run.
+- Not shown live: a NON_COMPLIANT finding (the probe complies; the checks are unit-tested in
+  `test/unit/agentcore-evaluator.test.ts`) and AC-02 (dev is excluded; the spike showed its Guard text flags
+  `inventory_guardrail`). Deliberately non-compliant fixtures are a later box.
+- A Runtime without a resource policy, such as one using only JWT inbound auth, is NON_COMPLIANT under AC-03.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.
