@@ -152,7 +152,7 @@ Recorded 2026-11-20 for Phase 1. Platform scope stays minimal until the account 
 
 | Choice | Decision |
 | --- | --- |
-| Network/egress | No Transit Gateway. Central egress is simulated: workload VPC with private isolated subnets in 1 AZ (dev) and interface endpoints, no internet egress. The network construct takes an egress profile so a central-egress binding can replace it later. |
+| Network/egress | One VPC per team account (dev, stg, prd, tooling), created by the platform StackSet `lz-<team>-network`: isolated subnets in use1-az1, the free S3 gateway endpoint, no internet or NAT gateway, IDs in `/lz/network/*`. Teams can't create or change VPCs (`lz-network-guardrails`); interface endpoints come only from the `lz-vpc-endpoints` catalog product. Default VPCs deleted. |
 | Frontend callback hosting | Private S3 bucket behind CloudFront (origin access control) on the default `*.cloudfront.net` HTTPS domain, which Cognito callbacks require. Within the CloudFront and S3 free tiers for the sandbox. |
 | Log retention/encryption | Short retention (days, as in the PoC config) with AWS-managed encryption. A customer-managed KMS key only where a service requires one. |
 | Model allowlist | Amazon Nova Lite (`us.amazon.nova-lite-v1:0`); model calls guarded by the organization Bedrock policy. |
@@ -256,14 +256,23 @@ the team-a dev, stg and prd OUs. `lz-agentcore-config-role` creates `AWSServiceR
 
 ## Pass 1 (2026-12-04)
 
-`@lz/agentcore-constructs`: `AgentNetwork` (isolated subnets, S3/Logs/Bedrock/Gateway endpoints), `AgentGateway`
+`@lz/agentcore-constructs`: `accountVpc()` (imports the account VPC from `/lz/network/*`), `AgentGateway`
 (policy engine always ENFORCE, `permitRoles`/`permitScope`, Lambda and Runtime targets, week-long logs) and
-`AgentRuntime` (VPC mode, gateway-only resource policy built from `allowGateway`). Starters `governed-mcp`,
-`user-context-agent` and `event-driven-agent` deployed to team-a-dev as Deployer; `npm run verify:agentcore:e2e`
-passed 10/10.
+`AgentRuntime` (VPC mode on the account VPC, gateway-only resource policy built from `allowGateway`). Starters
+`governed-mcp`, `user-context-agent` and `event-driven-agent` deployed to team-a-dev as Deployer.
+
+Account network: `lz-team-a-network` created one VPC in dev, stg, prd and tooling; the 68 default VPCs were deleted by
+hand. Deployer provisioned `lz-vpc-endpoints` (Bedrock Runtime, AgentCore Gateway) in dev from `lz-account-services`.
+`npm run verify:agentcore:e2e` passed 11/11 on the account VPC, including the `lz-network-guardrails` check: a stack
+with a VPC, run as the CDK execution role, fails with an SCP deny.
 
 - AgentCore policy names are unique in the account, not per engine: the construct prefixes them with the gateway name.
 - The first call to a new VPC Runtime took about 2 minutes; later calls take seconds.
+- AgentCore Runtime ENIs (`agentic_ai`, attachment `ela-attach`, owned by AWS) can't be detached from the account, and
+  stayed attached over an hour after the Runtime was deleted. Moving the starters off their own VPCs left two VPCs that
+  wait on AWS; with one platform VPC this can't recur.
+- Runtime log groups got streams but no events, with and without a Logs endpoint; the endpoint isn't the cause (Pass 2
+  telemetry). `lz-vpc-endpoints` keeps Logs optional and off.
 - Starters still lack the `cdk init` feature flags and their own `package.json`; both come with catalog packaging.
 
 ## Lessons for Phase 1

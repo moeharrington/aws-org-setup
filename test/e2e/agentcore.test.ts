@@ -13,6 +13,14 @@ import {
   InitiateAuthCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { PublishCommand, SNSClient } from '@aws-sdk/client-sns';
+import {
+  CloudFormationClient,
+  CreateStackCommand,
+  DeleteStackCommand,
+  DescribeStackEventsCommand,
+  waitUntilStackDeleteComplete,
+} from '@aws-sdk/client-cloudformation';
+import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { assumeRole, errorName, type Credentials } from '../integration/helpers';
 import { bearerPost, invocationsUrl, mcp, region, signedPost, starterContext } from './agentcore-client';
 
@@ -38,6 +46,30 @@ let admin: Credentials;
 let outputs: Record<string, Record<string, string>>;
 before(async () => {
   ({ admin, outputs } = await starterContext(ACCOUNT, [P1, P2, P3]));
+});
+
+describe(`Account network (${ACCOUNT})`, () => {
+  // Team CDK deploys run as the CloudFormation execution role, so this is what any team stack would hit.
+  test('a team deployment cannot create a VPC (lz-network-guardrails)', async () => {
+    const cfn = new CloudFormationClient({ region, credentials: admin });
+    const { Account: account } = await new STSClient({ region, credentials: admin }).send(new GetCallerIdentityCommand({}));
+    const { StackId } = await cfn.send(
+      new CreateStackCommand({
+        StackName: `agentcore-e2e-vpc-${randomUUID().slice(0, 8)}`,
+        TemplateBody: JSON.stringify({ Resources: { Vpc: { Type: 'AWS::EC2::VPC', Properties: { CidrBlock: '10.1.0.0/16' } } } }),
+        RoleARN: `arn:aws:iam::${account}:role/cdk-lz-cfn-exec-role-${account}-${region}`,
+        OnFailure: 'DELETE',
+      }),
+    );
+    try {
+      await waitUntilStackDeleteComplete({ client: cfn, maxWaitTime: 300 }, { StackName: StackId });
+    } finally {
+      await cfn.send(new DeleteStackCommand({ StackName: StackId })).catch(() => {});
+    }
+    const { StackEvents = [] } = await cfn.send(new DescribeStackEventsCommand({ StackName: StackId }));
+    const failure = StackEvents.find((e) => e.LogicalResourceId === 'Vpc' && e.ResourceStatus === 'CREATE_FAILED');
+    assert.match(failure?.ResourceStatusReason ?? 'created', /service control policy/i);
+  });
 });
 
 describe(`P1 governed MCP service (${ACCOUNT})`, () => {
