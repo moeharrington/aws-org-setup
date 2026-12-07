@@ -41,7 +41,7 @@ import {
   platformParameterName,
 } from '../../config/landing-zone';
 import { ORGANIZATION_ACCESS_ROLE_NAME } from '../../lib/accounts-stack';
-import { CATALOG_PRODUCTS, CATALOG_PROVISIONER_PATTERN } from '../../lib/service-catalog-stack';
+import { ACCOUNT_SERVICES, CATALOG_PRODUCTS, CATALOG_PROVISIONER_PATTERN } from '../../lib/service-catalog-stack';
 import { assumeRole, errorName, ssoRoleCredentials, type Credentials } from './helpers';
 
 // Phase 8 deployed state (read-only): the self-service portfolio in the management account, its share to every
@@ -50,9 +50,10 @@ import { assumeRole, errorName, ssoRoleCredentials, type Credentials } from './h
 
 const region = config.homeRegion;
 const team = config.teams[0].name;
-const productNames = Object.values(CATALOG_PRODUCTS)
-  .map((p) => p.name)
-  .sort();
+const toolingCatalogEntries = (Object.entries(CATALOG_PRODUCTS) as [keyof typeof CATALOG_PRODUCTS, (typeof CATALOG_PRODUCTS)[keyof typeof CATALOG_PRODUCTS]][]).filter(
+  ([key]) => !ACCOUNT_SERVICES.includes(key),
+);
+const productNames = toolingCatalogEntries.map(([, p]) => p.name).sort();
 
 describe('phase 8: self-service catalog (deployed)', () => {
   const organizations = new OrganizationsClient({ region });
@@ -97,7 +98,7 @@ describe('phase 8: self-service catalog (deployed)', () => {
       const { ProductViewDetails } = await servicecatalog.send(new SearchProductsAsAdminCommand({ PortfolioId: portfolioId }));
       const products = ProductViewDetails!.map((d) => d.ProductViewSummary!);
       assert.deepEqual(products.map((p) => p.Name).sort(), productNames);
-      for (const definition of Object.values(CATALOG_PRODUCTS)) {
+      for (const [, definition] of toolingCatalogEntries) {
         const product = products.find((p) => p.Name === definition.name)!;
         const { ProvisioningArtifactDetails } = await servicecatalog.send(new ListProvisioningArtifactsCommand({ ProductId: product.ProductId }));
         const active = ProvisioningArtifactDetails!.filter((a) => a.Active).map((a) => a.Name);
@@ -196,21 +197,32 @@ describe('phase 8: self-service catalog (deployed)', () => {
   });
 
   describe('who sees the catalog', () => {
-    test('Deployer in tooling sees both products with their parameters', async () => {
+    test('Deployer in tooling sees the tooling products and the account endpoints product', async () => {
       const sc = new ServiceCatalogClient({ region, credentials: ssoRoleCredentials(accountId('tooling'), 'Deployer') });
       const { ProductViewSummaries } = await sc.send(new SearchProductsCommand({}));
-      assert.deepEqual(ProductViewSummaries!.map((p) => p.Name).sort(), productNames);
+      assert.deepEqual(
+        ProductViewSummaries!.map((p) => p.Name).sort(),
+        Object.values(CATALOG_PRODUCTS).map((p) => p.name).sort(),
+      );
       const expectedParameters: Record<string, Record<string, string>> = {
         [CATALOG_PRODUCTS.repository.name]: { RepositoryName: '', RepositoryDescription: '' },
         [CATALOG_PRODUCTS.pipeline.name]: { RepositoryName: '', BranchName: 'main', PreDeployChecksBuildspec: '', PostDevChecksBuildspec: '' },
+        [CATALOG_PRODUCTS.agentCoreStarter.name]: {
+          Pattern: '',
+          RepositoryName: '',
+          BranchName: 'main',
+          PreDeployChecksBuildspec: '',
+          PostDevChecksBuildspec: '',
+        },
       };
-      for (const product of ProductViewSummaries!) {
+      for (const product of ProductViewSummaries!.filter((p) => p.Name! in expectedParameters)) {
         const { LaunchPathSummaries } = await sc.send(new ListLaunchPathsCommand({ ProductId: product.ProductId }));
         assert.equal(LaunchPathSummaries!.length, 1);
+        const [, def] = toolingCatalogEntries.find(([, d]) => d.name === product.Name)!;
         const { ProvisioningArtifactParameters } = await sc.send(
           new DescribeProvisioningParametersCommand({
             ProductId: product.ProductId,
-            ProvisioningArtifactName: CATALOG_PRODUCTS[product.Name === CATALOG_PRODUCTS.pipeline.name ? 'pipeline' : 'repository'].version,
+            ProvisioningArtifactName: def.version,
             PathId: LaunchPathSummaries![0].Id,
           }),
         );
@@ -238,10 +250,13 @@ describe('phase 8: self-service catalog (deployed)', () => {
     });
 
     for (const env of PIPELINE_ENVIRONMENTS) {
-      test(`Deployer in ${env} sees no products (the portfolio is shared to tooling OUs only)`, async () => {
+      test(`Deployer in ${env} sees only the account-services products`, async () => {
         const sc = new ServiceCatalogClient({ region, credentials: ssoRoleCredentials(accountId(env), 'Deployer') });
         const { ProductViewSummaries } = await sc.send(new SearchProductsCommand({}));
-        assert.deepEqual(ProductViewSummaries, []);
+        assert.deepEqual(
+          ProductViewSummaries!.map((p) => p.Name).sort(),
+          ACCOUNT_SERVICES.map((k) => CATALOG_PRODUCTS[k].name).sort(),
+        );
       });
     }
 

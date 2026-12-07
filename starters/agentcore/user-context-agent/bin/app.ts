@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { App, CfnOutput, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { App, CfnOutput, Duration, RemovalPolicy, Stack, Validations } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
@@ -77,7 +77,12 @@ const exchangeClient = userPool.addClient('ExchangeClient', {
   idTokenValidity: Duration.minutes(5),
 });
 // The L2 AuthFlow has no token-exchange flow.
-(exchangeClient.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = ['ALLOW_TOKEN_EXCHANGE_IMPERSONATION'];
+const cfnExchangeClient = exchangeClient.node.defaultChild as cognito.CfnUserPoolClient;
+cfnExchangeClient.explicitAuthFlows = ['ALLOW_TOKEN_EXCHANGE_IMPERSONATION'];
+Validations.of(cfnExchangeClient).acknowledge({
+  id: 'CloudFormation-Validate::W3030',
+  reason: 'Cognito supports ALLOW_TOKEN_EXCHANGE_IMPERSONATION; bundled schema is stale.',
+});
 const exchangeSecret = new secretsmanager.Secret(stack, 'ExchangeClientSecret', {
   description: `Client secret of the ${NAME}-exchange user pool client.`,
   secretStringValue: exchangeClient.userPoolClientSecret,

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DockerImage, Lazy, Stack } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
@@ -42,14 +42,23 @@ export class AgentRuntime extends Construct {
   constructor(scope: Construct, id: string, props: AgentRuntimeProps) {
     super(scope, id);
     const { account, region } = Stack.of(this);
+    // Pipeline builds pre-package `codePath/_bundle` once and promote those exact bytes across stages.
+    const prebuilt = join(props.codePath, '_bundle');
+    const agentRuntimeArtifact = existsSync(prebuilt)
+      ? agentcore.AgentRuntimeArtifact.fromCodeAsset({
+          path: prebuilt,
+          runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
+          entrypoint: ['main.py'],
+        })
+      : agentcore.AgentRuntimeArtifact.fromCodeAsset({
+          path: props.codePath,
+          runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
+          entrypoint: ['main.py'],
+          bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(props.codePath, dir) } },
+        });
     this.runtime = new agentcore.Runtime(this, 'Runtime', {
       runtimeName: props.runtimeName,
-      agentRuntimeArtifact: agentcore.AgentRuntimeArtifact.fromCodeAsset({
-        path: props.codePath,
-        runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
-        entrypoint: ['main.py'],
-        bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(props.codePath, dir) } },
-      }),
+      agentRuntimeArtifact,
       networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(this, {
         vpc: props.vpc ?? accountVpc(this),
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },

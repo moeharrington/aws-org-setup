@@ -135,6 +135,8 @@ export const memberAccountBudgetUsd = (config: LandingZoneConfig, accountName: s
   config.memberAccountBudgetOverridesUsd?.[accountName] ?? config.memberAccountMonthlyBudgetUsd;
 
 export const logBucketName = (config: LandingZoneConfig) => `lz-logs-${config.managementAccountId}-${config.homeRegion}`;
+export const catalogSeedBucketName = (config: LandingZoneConfig) =>
+  `lz-catalog-seeds-${config.managementAccountId}-${config.homeRegion}`;
 
 /** OU paths below the root, e.g. "Workloads/team-a/prd". Parents come before children. */
 export function organizationalUnitPaths(config: LandingZoneConfig): string[] {

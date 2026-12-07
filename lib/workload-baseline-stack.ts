@@ -13,6 +13,7 @@ import {
   PIPELINE_ENVIRONMENTS,
   PLATFORM_PARAMETER_PREFIX,
   WORKLOAD_BOUNDARY_NAME,
+  catalogSeedBucketName,
   networkStackSetName,
   platformParameterName,
   toolingBaselineStackSetName,
@@ -189,6 +190,10 @@ export const CATALOG_LAUNCH_STATEMENTS = [
     Effect: 'Allow',
     Action: [
       'codecommit:CreateRepository',
+      'codecommit:CreateCommit',
+      'codecommit:CreateBranch',
+      'codecommit:GetBranch',
+      'codecommit:GitPush',
       'codecommit:GetRepository',
       'codecommit:UpdateRepositoryDescription',
       'codecommit:GetRepositoryTriggers',
@@ -298,7 +303,7 @@ export const CATALOG_LAUNCH_STATEMENTS = [
 ];
 
 /** Tooling accounts only: what catalog products need (launch role, team parameters, shared artifact bucket). */
-export function toolingBaselineTemplate(): Record<string, any> {
+export function toolingBaselineTemplate(config: LandingZoneConfig): Record<string, any> {
   const parameters: Record<string, any> = {
     TeamName: { Type: 'String', AllowedPattern: '^[a-z][a-z0-9-]*$' },
   };
@@ -349,7 +354,18 @@ export function toolingBaselineTemplate(): Record<string, any> {
       Policies: [
         {
           PolicyName: 'provision-catalog-products',
-          PolicyDocument: { Version: '2012-10-17', Statement: CATALOG_LAUNCH_STATEMENTS },
+          PolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [
+              ...CATALOG_LAUNCH_STATEMENTS,
+              {
+                Sid: 'ReadStarterSeeds',
+                Effect: 'Allow',
+                Action: ['s3:GetObject', 's3:GetObjectVersion'],
+                Resource: sub(`arn:\${AWS::Partition}:s3:::${catalogSeedBucketName(config)}/*`),
+              },
+            ],
+          },
         },
       ],
     },
@@ -539,7 +555,7 @@ export class WorkloadBaselineStack extends Stack {
     super(scope, id, props);
     const { config, ouIds, accountIds } = props;
     const templateBody = JSON.stringify(workloadBaselineTemplate());
-    const toolingTemplateBody = JSON.stringify(toolingBaselineTemplate());
+    const toolingTemplateBody = JSON.stringify(toolingBaselineTemplate(config));
     const networkTemplateBody = JSON.stringify(networkBaselineTemplate());
     const operationPreferences = {
       concurrencyMode: 'SOFT_FAILURE_TOLERANCE',

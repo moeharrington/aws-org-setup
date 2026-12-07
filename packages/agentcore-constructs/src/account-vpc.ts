@@ -1,4 +1,4 @@
-import { Fn } from 'aws-cdk-lib';
+import { Annotations, Fn } from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { Construct } from 'constructs';
@@ -9,10 +9,13 @@ import type { Construct } from 'constructs';
  */
 export function accountVpc(scope: Construct, availabilityZones: string[] = ['us-east-1a']): ec2.IVpc {
   const parameter = (name: string) => ssm.StringParameter.valueForStringParameter(scope, `/lz/network/${name}`);
-  return ec2.Vpc.fromVpcAttributes(scope, 'AccountVpc', {
+  const vpc = ec2.Vpc.fromVpcAttributes(scope, 'AccountVpc', {
     vpcId: parameter('vpc-id'),
-    vpcCidrBlock: parameter('vpc-cidr'),
     availabilityZones,
     isolatedSubnetIds: Fn.split(',', parameter('subnet-ids'), availabilityZones.length),
   });
+  for (const subnet of vpc.isolatedSubnets) {
+    Annotations.of(subnet).acknowledgeWarning('@aws-cdk/aws-ec2:noSubnetRouteTableId', 'Runtime ENIs need no route table reference');
+  }
+  return vpc;
 }

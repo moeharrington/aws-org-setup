@@ -1,0 +1,91 @@
+{
+  "Parameters": {
+    "RepositoryName": {
+      "Type": "String",
+      "AllowedPattern": "^[a-z][a-z0-9-]{1,62}$",
+      "ConstraintDescription": "2-63 characters: lowercase letters, digits and hyphens, starting with a letter",
+      "Description": "Name of the new repository (cannot be changed later)"
+    },
+    "RepositoryDescription": {
+      "Type": "String",
+      "Default": "",
+      "Description": "Optional description",
+      "MaxLength": 1000
+    }
+  },
+  "Conditions": {
+    "HasDescription": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "RepositoryDescription"
+            },
+            ""
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "Repository": {
+      "Type": "AWS::CodeCommit::Repository",
+      "Properties": {
+        "RepositoryDescription": {
+          "Fn::If": [
+            "HasDescription",
+            {
+              "Ref": "RepositoryDescription"
+            },
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        },
+        "RepositoryName": {
+          "Ref": "RepositoryName"
+        }
+      },
+      "UpdateReplacePolicy": "Retain",
+      "DeletionPolicy": "Retain"
+    }
+  },
+  "Outputs": {
+    "CloneUrlHttp": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Repository",
+          "CloneUrlHttp"
+        ]
+      }
+    },
+    "CloneUrlGrc": {
+      "Value": {
+        "Fn::Join": [
+          "",
+          [
+            "codecommit::",
+            {
+              "Ref": "AWS::Region"
+            },
+            "://",
+            {
+              "Fn::GetAtt": [
+                "Repository",
+                "Name"
+              ]
+            }
+          ]
+        ]
+      }
+    },
+    "RepositoryArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "Repository",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

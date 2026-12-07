@@ -106,6 +106,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     tags,
     config,
     ouIds: organization.ouIds,
+    organizationId: organization.organization.attrId,
     description: 'Landing zone: self-service portfolio (repository and pipeline products) shared with tooling OUs',
   });
   // OU shares need Service Catalog organizations access; provisioning needs the tooling baseline (launch role).
@@ -128,6 +129,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     });
     // Service-managed StackSets need StackSets trusted access.
     agentCoreBaseline.addStackDependency(organizationServices);
+    serviceCatalog.addStackDependency(agentCoreBaseline);
 
     agentCoreCompliance = new AgentCoreComplianceStack(app, 'lz-agentcore-compliance', {
       env,

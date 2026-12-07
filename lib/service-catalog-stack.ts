@@ -1,8 +1,9 @@
 import { join } from 'node:path';
 import { CustomResource, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
-import { PolicyStatement, type IRole } from 'aws-cdk-lib/aws-iam';
+import { AnyPrincipal, PolicyStatement, type IRole } from 'aws-cdk-lib/aws-iam';
 import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
 import { LogGroup, RetentionDays } from 'aws-cdk-lib/aws-logs';
+import { BlockPublicAccess, Bucket, BucketEncryption, ObjectOwnership } from 'aws-cdk-lib/aws-s3';
 import {
   CfnPortfolioPrincipalAssociation,
   CloudFormationProduct,
@@ -17,8 +18,10 @@ import {
   CATALOG_LAUNCH_ROLE_NAME,
   CATALOG_PORTFOLIO_NAME,
   ENDPOINTS_LAUNCH_ROLE_NAME,
+  catalogSeedBucketName,
   type LandingZoneConfig,
 } from '../config/landing-zone';
+import { AgentCoreStarterProduct } from './catalog/agentcore-starter-product';
 import { PipelineProduct } from './catalog/pipeline-product';
 import { RepositoryProduct } from './catalog/repository-product';
 import { VpcEndpointsProduct } from './catalog/vpc-endpoints-product';
@@ -32,19 +35,30 @@ export const CATALOG_PROVISIONER_PATTERN = 'arn:aws:iam:::role/aws-reserved/sso.
 export const CATALOG_PRODUCTS = {
   repository: {
     name: 'lz-repository',
-    version: 'v1',
+    version: 'v2',
+    previousVersions: ['v1'],
     description: 'CodeCommit repository for a team application. Terminating the product keeps the repository.',
   },
   pipeline: {
     name: 'lz-pipeline',
-    version: 'v1',
+    version: 'v2',
+    previousVersions: ['v1'],
     description:
       'CI/CD for a repository with a CDK app: Dev on push, Stg and Prd after approval, optional check stages. ' +
       'Terminating the product deletes the pipeline only.',
   },
+  agentCoreStarter: {
+    name: 'lz-agentcore-starter',
+    version: 'v1',
+    previousVersions: [],
+    description:
+      'AgentCore starter (governed-mcp, user-context-agent, event-driven-agent): seeds a retained repository with ' +
+      '@lz/agentcore-constructs and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs lz-vpc-endpoints for Runtimes.',
+  },
   vpcEndpoints: {
     name: 'lz-vpc-endpoints',
     version: 'v1',
+    previousVersions: [],
     description:
       'Interface endpoints in the account VPC (Bedrock Runtime, AgentCore Gateway, optionally CloudWatch Logs), about ' +
       '$7/month each. Provision once per account; terminating removes them.',
@@ -52,7 +66,7 @@ export const CATALOG_PRODUCTS = {
 } as const;
 
 /** Products of the account-services portfolio, which every team account sees; the rest are for tooling accounts. */
-const ACCOUNT_SERVICES: readonly (keyof typeof CATALOG_PRODUCTS)[] = ['vpcEndpoints'];
+export const ACCOUNT_SERVICES: readonly (keyof typeof CATALOG_PRODUCTS)[] = ['vpcEndpoints'];
 
 /** CloudFormation has no OU share resource; Service Catalog runs one share operation per portfolio at a time. */
 const SHARE_HANDLER = `
@@ -113,6 +127,7 @@ exports.handler = async (event) => {
 export interface ServiceCatalogStackProps extends StackProps {
   readonly config: LandingZoneConfig;
   readonly ouIds: ReadonlyMap<string, string>;
+  readonly organizationId: string;
 }
 
 /**
@@ -124,11 +139,35 @@ export interface ServiceCatalogStackProps extends StackProps {
 export class ServiceCatalogStack extends Stack {
   readonly portfolio: Portfolio;
   readonly accountServicesPortfolio: Portfolio;
+  readonly seedBucket: Bucket;
   readonly productStacks: Record<keyof typeof CATALOG_PRODUCTS, ProductStack>;
 
   constructor(scope: Construct, id: string, props: ServiceCatalogStackProps) {
     super(scope, id, props);
-    const { config, ouIds } = props;
+    const { config, ouIds, organizationId } = props;
+
+    // Versioned, retained release store for starter seed ZIPs read cross-account by tooling launch roles.
+    this.seedBucket = new Bucket(this, 'SeedBucket', {
+      bucketName: catalogSeedBucketName(config),
+      versioned: true,
+      encryption: BucketEncryption.S3_MANAGED,
+      blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
+      objectOwnership: ObjectOwnership.BUCKET_OWNER_ENFORCED,
+      enforceSSL: true,
+      removalPolicy: RemovalPolicy.RETAIN,
+    });
+    this.seedBucket.addToResourcePolicy(
+      new PolicyStatement({
+        sid: 'AllowLaunchRoleReadSeeds',
+        principals: [new AnyPrincipal()],
+        actions: ['s3:GetObject', 's3:GetObjectVersion'],
+        resources: [this.seedBucket.arnForObjects('*')],
+        conditions: {
+          StringEquals: { 'aws:PrincipalOrgID': organizationId },
+          ArnLike: { 'aws:PrincipalArn': `arn:${this.partition}:iam::*:role/${CATALOG_LAUNCH_ROLE_NAME}` },
+        },
+      }),
+    );
 
     this.portfolio = new Portfolio(this, 'Portfolio', {
       displayName: CATALOG_PORTFOLIO_NAME,
@@ -144,6 +183,7 @@ export class ServiceCatalogStack extends Stack {
     this.productStacks = {
       repository: new RepositoryProduct(this, 'RepositoryProduct'),
       pipeline: new PipelineProduct(this, 'PipelineProduct'),
+      agentCoreStarter: new AgentCoreStarterProduct(this, 'AgentCoreStarterProduct', { assetBucket: this.seedBucket }),
       vpcEndpoints: new VpcEndpointsProduct(this, 'VpcEndpointsProduct'),
     };
 
@@ -159,7 +199,10 @@ export class ServiceCatalogStack extends Stack {
         productName: definition.name,
         owner: 'Platform team',
         description: definition.description,
-        productVersions: [history.currentVersion()],
+        productVersions: [
+          ...definition.previousVersions.map((v) => history.versionFromSnapshot(v)),
+          history.currentVersion(),
+        ],
       });
       const portfolio = ACCOUNT_SERVICES.includes(key) ? this.accountServicesPortfolio : this.portfolio;
       portfolio.addProduct(product);
@@ -220,7 +263,7 @@ export class ServiceCatalogStack extends Stack {
         resourceType: 'Custom::PortfolioOrganizationShare',
         properties: { PortfolioId: this.portfolio.portfolioId, OrganizationalUnitId: ouId },
       });
-      share.node.addDependency(this.portfolio, provisioners);
+      share.node.addDependency(this.portfolio, provisioners, this.seedBucket);
       // One share operation at a time.
       if (previous) share.node.addDependency(previous);
       previous = share;

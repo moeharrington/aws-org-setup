@@ -289,6 +289,14 @@ platform-provided pools is Pass 2.
 - A Runtime stack's security group can't be deleted until AWS releases the Runtime's ENI (over an hour), so deleting
   a Runtime stack stalls in cleanup. Pass 2: a platform-provided Runtime security group in the account network.
 
+Catalog (2026-12-07): `@lz/agentcore-constructs` compiled and packed into each starter's `vendor/` with standalone
+`package.json`, lockfile and CDK flags; deterministic seed ZIPs and `manifest.json` under `starters/releases/v1/`
+(`npm run build:starters`), stored in `lz-catalog-seeds-537184156408-us-east-1`. `lz-repository` v2 and `lz-pipeline`
+v2 moved to L2s (`Repository`, `LogGroup`, `Role`, `PipelineProject`, `Rule`, typed `CfnPipeline` for conditional
+stages; logical IDs and `v1` snapshots preserved). `lz-agentcore-starter` v1 seeds a retained CodeCommit repository on
+initial creation and wires the `Package` ZIP stage (`agent/_bundle` + SHA-256 manifest) into Dev/Stg/Prd. Deployed to
+management and tooling (`verify:phase8` 14/14; team-a had no existing provisioned products in tooling).
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

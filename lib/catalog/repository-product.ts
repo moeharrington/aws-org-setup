@@ -1,5 +1,5 @@
-import { CfnCondition, CfnOutput, CfnParameter, Fn, RemovalPolicy, Aws } from 'aws-cdk-lib';
-import { CfnRepository } from 'aws-cdk-lib/aws-codecommit';
+import { Aws, CfnCondition, CfnOutput, CfnParameter, Fn, RemovalPolicy } from 'aws-cdk-lib';
+import { type CfnRepository, Repository } from 'aws-cdk-lib/aws-codecommit';
 import type { ProductStackProps } from 'aws-cdk-lib/aws-servicecatalog';
 import type { Construct } from 'constructs';
 import { PlatformProductStack } from './platform-product-stack';
@@ -29,14 +29,15 @@ export class RepositoryProduct extends PlatformProductStack {
       expression: Fn.conditionNot(Fn.conditionEquals(description.valueAsString, '')),
     });
 
-    const repository = new CfnRepository(this, 'Repository', {
+    const repository = new Repository(this, 'Repository', {
       repositoryName: name.valueAsString,
-      repositoryDescription: Fn.conditionIf(hasDescription.logicalId, description.valueAsString, Aws.NO_VALUE).toString(),
+      description: Fn.conditionIf(hasDescription.logicalId, description.valueAsString, Aws.NO_VALUE).toString(),
     });
     repository.applyRemovalPolicy(RemovalPolicy.RETAIN);
+    (repository.node.defaultChild as CfnRepository).overrideLogicalId('Repository');
 
-    new CfnOutput(this, 'CloneUrlHttp', { value: repository.attrCloneUrlHttp });
-    new CfnOutput(this, 'CloneUrlGrc', { value: `codecommit::${Aws.REGION}://${name.valueAsString}` });
-    new CfnOutput(this, 'RepositoryArn', { value: repository.attrArn });
+    new CfnOutput(this, 'CloneUrlHttp', { value: repository.repositoryCloneUrlHttp });
+    new CfnOutput(this, 'CloneUrlGrc', { value: repository.repositoryCloneUrlGrc });
+    new CfnOutput(this, 'RepositoryArn', { value: repository.repositoryArn });
   }
 }
