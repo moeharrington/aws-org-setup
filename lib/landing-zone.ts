@@ -93,6 +93,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     env,
     tags,
     config,
+    agentCore,
     ouIds: organization.ouIds,
     terminationProtection: true,
     description: 'Landing zone: service control policies for workload accounts',

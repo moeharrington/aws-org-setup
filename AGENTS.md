@@ -69,5 +69,5 @@ AgentCore enablement. Status is the checkboxes in section 9 of
   resource even when the value is unchanged, and replacing an assignment removes the access.
 - Catalog product versions are locked: any template change needs a new version in `product-stack-snapshots/`.
 - Team stack names must not start with `lz-`; the SCPs protect that prefix.
-- The AgentCore probe suites (`npm run verify:agentcore:{probe,pilot,guardrails,identity,invocation}`) need the deployed probe
-  stack in team-a-dev. Run them one at a time: the guardrail suite adds temporary policies.
+- `npm run verify:agentcore:e2e` needs the three starters (`starters/agentcore/*`) deployed in team-a-dev. It creates
+  and deletes synthetic Cognito users and short-lived `agentcore-e2e-*` stacks.

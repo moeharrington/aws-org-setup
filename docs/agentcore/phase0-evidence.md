@@ -28,7 +28,9 @@ requirement mapping recorded 2026-11-20.
 
 All five need the probe stack ([app.ts](../../test/agentcore-probe/app.ts)) and `lz-admin` SSO credentials. The
 guardrail and pilot tests create temporary resources (`guardrail_probe_*` policies, `agentcore-pilot-*` gateways) and
-delete them; the identity test creates and deletes synthetic Cognito users. None are part of `verify:all`.
+delete them; the identity test creates and deletes synthetic Cognito users. None are part of `verify:all`. The probe
+stack and its code were removed in Pass 1 (last in commit `c635c9d`); the starters and `verify:agentcore:e2e`
+replace them, and the SCP drafts became `lz-agentcore-guardrails`.
 
 Topology: HTTP ingress gateway (AWS_IAM, policy engine ENFORCE) -> Runtime (VPC mode, isolated subnet, 1 AZ) -> MCP
 tools gateway (AWS_IAM, policy engine ENFORCE) -> Lambda (`get_inventory`, `delete_item`). P3 adds an SNS topic and a
@@ -274,6 +276,18 @@ with a VPC, run as the CDK execution role, fails with an SCP deny.
 - Runtime log groups got streams but no events, with and without a Logs endpoint; the endpoint isn't the cause (Pass 2
   telemetry). `lz-vpc-endpoints` keeps Logs optional and off.
 - Starters still lack the `cdk init` feature flags and their own `package.json`; both come with catalog packaging.
+
+Controls: `lz-agentcore-guardrails` (stg, prd: policy engines ENFORCE) and `lz-agentcore-guardrails-dev` (dev:
+ENFORCE or LOG_ONLY) on the enabled OUs, from the Phase 0 drafts: gateway authorizer IAM or CUSTOM_JWT, JWT discovery
+URL a Cognito pool in the home Region, an attached policy engine, Runtimes in VPC mode, and no stopping or changing the
+Config recorder or delivery channel. `lz-config-*` joined the protected role patterns (SCP, boundary, evaluator).
+Access Analyzer: no findings. `verify:agentcore:e2e` 12/12: a Runtime in PUBLIC mode, run as the CDK execution role,
+fails with an SCP deny, and `governed-mcp` deploys from scratch under the SCP. Simulation of the issuer statement: P2's
+pool allowed; another issuer and another Region's pool denied. Teams may use their own Cognito pools; pinning to
+platform-provided pools is Pass 2.
+
+- A Runtime stack's security group can't be deleted until AWS releases the Runtime's ENI (over an hour), so deleting
+  a Runtime stack stalls in cleanup. Pass 2: a platform-provided Runtime security group in the account network.
 
 ## Lessons for Phase 1
 

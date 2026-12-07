@@ -43,6 +43,12 @@ export const AGENTCORE_BASELINE_STACK_SET_NAME = 'lz-agentcore-baseline';
 /** Organization rule names start with this; in member accounts they appear as `OrgConfigRule-<name>-<suffix>`. */
 export const AGENTCORE_RULE_PREFIX = 'lz-agentcore-';
 
+export const AGENTCORE_GUARDRAILS_SCP_NAME = 'lz-agentcore-guardrails';
+/** CUSTOM_JWT gateways may only use these discovery URLs (StringLike patterns): Cognito user pools in the home Region. */
+export const approvedDiscoveryUrls = (config: LandingZoneConfig) => [
+  `https://cognito-idp.${config.homeRegion}.amazonaws.com/${config.homeRegion}_*/.well-known/openid-configuration`,
+];
+
 /** Account names of the enabled environments, e.g. "team-a-dev". */
 export function agentCoreAccountNames(agentCore: AgentCoreConfig): string[] {
   return agentCore.teams.flatMap((team) => team.environments.map((env) => `${team.name}-${env}`));

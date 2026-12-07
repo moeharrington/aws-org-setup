@@ -30,6 +30,7 @@ export const PROTECTED_ROLE_PATTERNS = [
   'aws-reserved/*',
   'stacksets-exec-*',
   'lz-catalog-*',
+  'lz-config-*',
 ];
 
 const accountArn = (resource: string) => ({ 'Fn::Sub': 'arn:${AWS::Partition}:iam::${AWS::AccountId}:' + resource });

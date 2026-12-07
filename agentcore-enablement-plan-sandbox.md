@@ -274,7 +274,7 @@ Breadth first: every piece exists and works on the happy path plus the key denia
 
 - [x] Library: extract the probe's Runtime (VPC mode on the account VPC, gateway-only resource policy), gateways (IAM and JWT), Lambda tool binding, and policy engine (ENFORCE outside dev) into `@lz/agentcore-constructs` with compliant defaults. Only what P1–P3 use. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#pass-1-2026-12-04).)
 - [x] Starters P1 (Lambda tool), P2 (two-user read, ownership check in the tool) and P3 (SNS trigger, ticket example) on the library, deployed to team-a-dev. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#pass-1-2026-12-04).)
-- [ ] Controls: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), and `lz-config-*` in the protected role patterns. One management deploy. (`lz-network-guardrails` is deployed: one platform VPC per account, endpoints only through `lz-vpc-endpoints`.)
+- [x] Controls: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), and `lz-config-*` in the protected role patterns. One management deploy. (`lz-network-guardrails` is deployed: one platform VPC per account, endpoints only through `lz-vpc-endpoints`.)
 - [ ] Catalog: package the library (`npm pack` in `vendor/`) and starters, add the AgentCore starter product (seeded, retained repository) and the ZIP packaging profile; in the same version bump move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs) (typed `CfnPipeline` for the conditional stages; stable logical IDs and retained resources); snapshot; update team-a's provisioned products.
 - [ ] Provision P1–P3 as Deployer and promote each through the team pipeline to stg and prd.
 - [ ] `npm run verify:agentcore:e2e`: per pattern, the allowed call works; direct Runtime and tool calls, user A reading B's records, and one SCP-covered change fail; the scan flags one non-compliant fixture. It replaces the Phase 0 probe suites (`verify:agentcore:{probe,pilot,guardrails,identity,invocation}`), which are deleted with the probe stack.
@@ -315,7 +315,7 @@ Do not substitute snapshots for runtime authorization evidence. Use synthesis te
 
 Pass 1 covers the happy path and key denials with one e2e suite; the table is Pass 2's target. Add unit tests only for logic the e2e suite can't reach cheaply (for example policy parsing), not template assertions that synthesis or e2e already prove. Run `npm run typecheck`, `npm test`, and synthesis before deploying.
 
-Live tests belong behind explicit commands such as `verify:agentcore:pilot` and `verify:agentcore:catalog`; these names are proposed, not existing scripts. Existing `verify:*` commands can create/delete resources and some promote fixtures to stg/prd. Do not use `verify:all` as an unexamined smoke test. Scope live changes and cleanup to the selected fixture accounts/resources and make their effects clear before execution.
+Live tests belong behind explicit commands such as `verify:agentcore:e2e`. Existing `verify:*` commands can create/delete resources and some promote fixtures to stg/prd. Do not use `verify:all` as an unexamined smoke test. Scope live changes and cleanup to the selected fixture accounts/resources and make their effects clear before execution.
 
 ## 11. Production readiness and operating responsibilities
 

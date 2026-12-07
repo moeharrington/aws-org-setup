@@ -1,7 +1,0 @@
-{
-  "app": "npx tsx app.ts",
-  "context": {
-    "@aws-cdk/core:bootstrapQualifier": "lz",
-    "@aws-cdk/core:permissionsBoundary": { "name": "lz-workload-boundary" }
-  }
-}

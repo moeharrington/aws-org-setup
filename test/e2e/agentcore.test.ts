@@ -48,15 +48,15 @@ before(async () => {
   ({ admin, outputs } = await starterContext(ACCOUNT, [P1, P2, P3]));
 });
 
-describe(`Account network (${ACCOUNT})`, () => {
-  // Team CDK deploys run as the CloudFormation execution role, so this is what any team stack would hit.
-  test('a team deployment cannot create a VPC (lz-network-guardrails)', async () => {
+describe(`Controls (${ACCOUNT})`, () => {
+  /** Creates a one-resource stack as the CDK execution role, which every team CDK deploy uses; returns its failure reason. */
+  const teamStackFailure = async (name: string, type: string, properties: (account: string) => object) => {
     const cfn = new CloudFormationClient({ region, credentials: admin });
     const { Account: account } = await new STSClient({ region, credentials: admin }).send(new GetCallerIdentityCommand({}));
     const { StackId } = await cfn.send(
       new CreateStackCommand({
-        StackName: `agentcore-e2e-vpc-${randomUUID().slice(0, 8)}`,
-        TemplateBody: JSON.stringify({ Resources: { Vpc: { Type: 'AWS::EC2::VPC', Properties: { CidrBlock: '10.1.0.0/16' } } } }),
+        StackName: `agentcore-e2e-${name}-${randomUUID().slice(0, 8)}`,
+        TemplateBody: JSON.stringify({ Resources: { Resource: { Type: type, Properties: properties(account!) } } }),
         RoleARN: `arn:aws:iam::${account}:role/cdk-lz-cfn-exec-role-${account}-${region}`,
         OnFailure: 'DELETE',
       }),
@@ -67,8 +67,21 @@ describe(`Account network (${ACCOUNT})`, () => {
       await cfn.send(new DeleteStackCommand({ StackName: StackId })).catch(() => {});
     }
     const { StackEvents = [] } = await cfn.send(new DescribeStackEventsCommand({ StackName: StackId }));
-    const failure = StackEvents.find((e) => e.LogicalResourceId === 'Vpc' && e.ResourceStatus === 'CREATE_FAILED');
-    assert.match(failure?.ResourceStatusReason ?? 'created', /service control policy/i);
+    return StackEvents.find((e) => e.LogicalResourceId === 'Resource' && e.ResourceStatus === 'CREATE_FAILED')?.ResourceStatusReason ?? 'created';
+  };
+
+  test('a team deployment cannot create a VPC (lz-network-guardrails)', async () => {
+    assert.match(await teamStackFailure('vpc', 'AWS::EC2::VPC', () => ({ CidrBlock: '10.1.0.0/16' })), /service control policy/i);
+  });
+
+  test('a team deployment cannot create a Runtime outside VPC mode (lz-agentcore-guardrails)', async () => {
+    const reason = await teamStackFailure('runtime', 'AWS::BedrockAgentCore::Runtime', (account) => ({
+      AgentRuntimeName: `e2e_public_${randomUUID().slice(0, 8)}`,
+      AgentRuntimeArtifact: { ContainerConfiguration: { ContainerUri: `${account}.dkr.ecr.${region}.amazonaws.com/none:latest` } },
+      RoleArn: `arn:aws:iam::${account}:role/cdk-lz-cfn-exec-role-${account}-${region}`,
+      NetworkConfiguration: { NetworkMode: 'PUBLIC' },
+    }));
+    assert.match(reason, /service control policy/i);
   });
 });
 

@@ -8,7 +8,7 @@ const role = (name: string) => `arn:aws:iam::111111111111:role/${name}`;
 const RUNTIME_ARN = 'arn:aws:bedrock-agentcore:us-east-1:111111111111:runtime/agent-abc';
 const GATEWAY_ROLES = new Set([role('ingress-gateway'), role('users-gateway')]);
 
-// The probe's gateway-only policy (test/agentcore-probe/app.ts).
+// The gateway-only policy AgentRuntime writes (@lz/agentcore-constructs).
 const deny = (overrides: Record<string, unknown> = {}) => ({
   Sid: 'DenyEveryoneElse',
   Effect: 'Deny',

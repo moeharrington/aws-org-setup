@@ -1,6 +1,7 @@
 import { Stack, type StackProps } from 'aws-cdk-lib';
 import { CfnPolicy } from 'aws-cdk-lib/aws-organizations';
 import type { Construct } from 'constructs';
+import { AGENTCORE_GUARDRAILS_SCP_NAME, agentCoreOuPaths, approvedDiscoveryUrls, type AgentCoreConfig } from '../config/agentcore';
 import {
   CDK_QUALIFIER,
   CICD_ONLY_ENVIRONMENTS,
@@ -250,8 +251,79 @@ export const NETWORK_GUARDRAILS_POLICY = {
   ],
 };
 
+const GATEWAY_WRITES = ['bedrock-agentcore:CreateGateway', 'bedrock-agentcore:UpdateGateway'];
+const RUNTIME_WRITES = ['bedrock-agentcore:CreateAgentRuntime', 'bedrock-agentcore:UpdateAgentRuntime'];
+
+/**
+ * Attached to the OUs of AgentCore-enabled environments (keys live-tested in Phase 0). Gateways have an IAM or approved
+ * JWT authorizer and an attached policy engine in an allowed mode; Runtimes run in VPC mode; the Config recorder and
+ * delivery channel the scans rely on can't be stopped or changed.
+ */
+export function agentCoreGuardrailsPolicy(policyEngineModes: string[], discoveryUrls: string[]) {
+  return {
+    Version: '2012-10-17',
+    Statement: [
+      {
+        Sid: 'RequireGatewayPolicyEngine',
+        Effect: 'Deny',
+        Action: GATEWAY_WRITES,
+        Resource: '*',
+        Condition: { Null: { 'bedrock-agentcore:PolicyEngineArn': 'true' }, ...exceptPlatform },
+      },
+      {
+        Sid: 'RequireGatewayPolicyEngineMode',
+        Effect: 'Deny',
+        Action: GATEWAY_WRITES,
+        Resource: '*',
+        Condition: { StringNotEquals: { 'bedrock-agentcore:PolicyEngineMode': policyEngineModes }, ...exceptPlatform },
+      },
+      {
+        Sid: 'RequireGatewayAuthorizer',
+        Effect: 'Deny',
+        Action: GATEWAY_WRITES,
+        Resource: '*',
+        Condition: { StringNotEquals: { 'bedrock-agentcore:GatewayAuthorizerType': ['AWS_IAM', 'CUSTOM_JWT'] }, ...exceptPlatform },
+      },
+      {
+        Sid: 'RequireApprovedJwtIssuer',
+        Effect: 'Deny',
+        Action: GATEWAY_WRITES,
+        Resource: '*',
+        Condition: {
+          StringEquals: { 'bedrock-agentcore:GatewayAuthorizerType': 'CUSTOM_JWT' },
+          StringNotLike: { 'bedrock-agentcore:DiscoveryUrl': discoveryUrls },
+          ...exceptPlatform,
+        },
+      },
+      // Which subnets and egress a Runtime uses is an AWS Config check (AC-06).
+      {
+        Sid: 'RequireRuntimeVpc',
+        Effect: 'Deny',
+        Action: RUNTIME_WRITES,
+        Resource: '*',
+        Condition: { Null: { 'bedrock-agentcore:subnets': 'true' }, ...exceptPlatform },
+      },
+      {
+        Sid: 'ProtectComplianceRecording',
+        Effect: 'Deny',
+        Action: [
+          'config:DeleteConfigurationRecorder',
+          'config:DeleteDeliveryChannel',
+          'config:PutConfigurationRecorder',
+          'config:PutDeliveryChannel',
+          'config:StopConfigurationRecorder',
+        ],
+        Resource: '*',
+        Condition: exceptPlatform,
+      },
+    ],
+  };
+}
+
 export interface ServiceControlPoliciesStackProps extends StackProps {
   readonly config: LandingZoneConfig;
+  /** Enables the AgentCore guardrails on the OUs of these environments. */
+  readonly agentCore?: AgentCoreConfig;
   /** OU id keyed by path, e.g. "Workloads/team-a/prd". */
   readonly ouIds: ReadonlyMap<string, string>;
 }
@@ -282,6 +354,25 @@ export class ServiceControlPoliciesStack extends Stack {
       content: NETWORK_GUARDRAILS_POLICY,
       targetIds: [ouId('Workloads')],
     });
+
+    if (props.agentCore) {
+      const paths = agentCoreOuPaths(props.agentCore, props.config);
+      const discoveryUrls = approvedDiscoveryUrls(props.config);
+      // Dev may also try policies in LOG_ONLY; AWS Config flags LOG_ONLY policies elsewhere (AC-02).
+      const variants = [
+        { id: 'AgentCoreGuardrails', name: AGENTCORE_GUARDRAILS_SCP_NAME, modes: ['ENFORCE'], paths: paths.filter((p) => !p.endsWith('/dev')) },
+        { id: 'AgentCoreGuardrailsDev', name: `${AGENTCORE_GUARDRAILS_SCP_NAME}-dev`, modes: ['ENFORCE', 'LOG_ONLY'], paths: paths.filter((p) => p.endsWith('/dev')) },
+      ];
+      for (const { id, name, modes, paths: targets } of variants.filter((v) => v.paths.length > 0)) {
+        new CfnPolicy(this, id, {
+          name,
+          description: `Landing zone: AgentCore gateways and Runtimes (${modes.join('/')} policy engines), Config recording protected`,
+          type: 'SERVICE_CONTROL_POLICY',
+          content: agentCoreGuardrailsPolicy(modes, discoveryUrls),
+          targetIds: targets.map(ouId),
+        });
+      }
+    }
 
     new CfnPolicy(this, 'CicdOnly', {
       name: CICD_ONLY_SCP_NAME,
