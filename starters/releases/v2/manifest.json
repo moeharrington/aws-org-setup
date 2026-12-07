@@ -1,0 +1,21 @@
+{
+  "version": "v2",
+  "library": {
+    "tarball": "lz-agentcore-constructs-0.1.0.tgz",
+    "sha256": "3713ddfe9c8c89b5194e7e12eebdb8c6ae8b159038fb1bd133b2c233b37f31df"
+  },
+  "starters": {
+    "governed-mcp": {
+      "zip": "governed-mcp.zip",
+      "sha256": "d3bab7221bfa2d1d88c702fc66b23243f917b50d63b584cbb662e19662a08dd0"
+    },
+    "user-context-agent": {
+      "zip": "user-context-agent.zip",
+      "sha256": "5c92d545768a696aa82e4ba8320bebfaddc78c5e2d28dc904ae639faaabdefee"
+    },
+    "event-driven-agent": {
+      "zip": "event-driven-agent.zip",
+      "sha256": "26233e490f2648f894d3e4d1e6ebc1b0463399debc455dcac43f8f9cc1441114"
+    }
+  }
+}

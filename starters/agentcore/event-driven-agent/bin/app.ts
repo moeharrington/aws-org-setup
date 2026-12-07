@@ -62,6 +62,8 @@ const trigger = new NodejsFunction(stack, 'Trigger', {
   environment: { INGRESS_GATEWAY_URL: ingress.url, AGENT_TARGET: 'agent' },
   timeout: Duration.minutes(3),
   retryAttempts: 0,
+  // `@aws-cdk/aws-lambda-nodejs:sdkV3ExcludeSmithyPackages` excludes `@smithy/*` unless bundled explicitly.
+  bundling: { bundleAwsSDK: true },
   logGroup: triggerLogs,
 });
 events.addSubscription(new subscriptions.LambdaSubscription(trigger));

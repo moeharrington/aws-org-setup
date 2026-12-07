@@ -9,7 +9,7 @@ import { PlatformProductStack } from './platform-product-stack';
 import { REPOSITORY_NAME_CONSTRAINT, REPOSITORY_NAME_PATTERN } from './repository-product';
 
 export const AGENTCORE_STARTER_PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent'] as const;
-export const STARTER_RELEASE_VERSION = 'v1';
+export const STARTER_RELEASE_VERSION = 'v2';
 export const STARTER_RELEASE_DIR = join(__dirname, '..', '..', 'starters', 'releases', STARTER_RELEASE_VERSION);
 
 /**

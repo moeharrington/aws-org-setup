@@ -49,8 +49,8 @@ export const CATALOG_PRODUCTS = {
   },
   agentCoreStarter: {
     name: 'lz-agentcore-starter',
-    version: 'v1',
-    previousVersions: [],
+    version: 'v2',
+    previousVersions: ['v1'],
     description:
       'AgentCore starter (governed-mcp, user-context-agent, event-driven-agent): seeds a retained repository with ' +
       '@lz/agentcore-constructs and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs lz-vpc-endpoints for Runtimes.',

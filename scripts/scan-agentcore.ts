@@ -73,7 +73,16 @@ async function scan(accountName: string, accountId: string): Promise<{ lines: st
 
   // Margin for clock skew between this machine and Config's timestamps.
   const started = new Date(Date.now() - 5_000);
-  await client.send(new StartConfigRulesEvaluationCommand({ ConfigRuleNames: rules.map((r) => r.ConfigRuleName!) }));
+  // StartConfigRulesEvaluation allows at most one call per minute per rule.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await client.send(new StartConfigRulesEvaluationCommand({ ConfigRuleNames: rules.map((r) => r.ConfigRuleName!) }));
+      break;
+    } catch (error: any) {
+      if (error.name !== 'LimitExceededException' || attempt === 6) throw error;
+      await sleep(15_000);
+    }
+  }
 
   // Config stores no NOT_APPLICABLE results, so a rule counts as done once it records any evaluation after the start.
   const inScope = (rule: ConfigRule) => (rule.Scope?.ComplianceResourceTypes ?? []).flatMap((type) => inventory.get(type) ?? []);

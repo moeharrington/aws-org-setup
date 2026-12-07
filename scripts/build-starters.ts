@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path';
 const ROOT = resolve(__dirname, '..');
 const CONSTRUCTS_DIR = join(ROOT, 'packages', 'agentcore-constructs');
 const STARTERS_DIR = join(ROOT, 'starters', 'agentcore');
-const RELEASE_VERSION = 'v1';
+const RELEASE_VERSION = 'v2';
 const RELEASE_DIR = join(ROOT, 'starters', 'releases', RELEASE_VERSION);
 const PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent'] as const;
 const EXCLUDED = new Set(['node_modules', 'cdk.out', '.cdk.staging', '_bundle', 'release-manifest.json']);

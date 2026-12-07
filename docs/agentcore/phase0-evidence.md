@@ -290,12 +290,23 @@ platform-provided pools is Pass 2.
   a Runtime stack stalls in cleanup. Pass 2: a platform-provided Runtime security group in the account network.
 
 Catalog (2026-12-07): `@lz/agentcore-constructs` compiled and packed into each starter's `vendor/` with standalone
-`package.json`, lockfile and CDK flags; deterministic seed ZIPs and `manifest.json` under `starters/releases/v1/`
-(`npm run build:starters`), stored in `lz-catalog-seeds-537184156408-us-east-1`. `lz-repository` v2 and `lz-pipeline`
-v2 moved to L2s (`Repository`, `LogGroup`, `Role`, `PipelineProject`, `Rule`, typed `CfnPipeline` for conditional
-stages; logical IDs and `v1` snapshots preserved). `lz-agentcore-starter` v1 seeds a retained CodeCommit repository on
-initial creation and wires the `Package` ZIP stage (`agent/_bundle` + SHA-256 manifest) into Dev/Stg/Prd. Deployed to
-management and tooling (`verify:phase8` 14/14; team-a had no existing provisioned products in tooling).
+`package.json`, lockfile and CDK flags; deterministic seed ZIPs and `manifest.json` under `starters/releases/v1/` and
+`v2/` (`npm run build:starters`), stored in `lz-catalog-seeds-537184156408-us-east-1`. `lz-repository` v2 and
+`lz-pipeline` v2 moved to L2s (`Repository`, `LogGroup`, `Role`, `PipelineProject`, `Rule`, typed `CfnPipeline` for
+conditional stages; logical IDs and `v1` snapshots preserved). `lz-agentcore-starter` v1/v2 seeds a retained CodeCommit
+repository on initial creation and wires the `Package` ZIP stage (`agent/_bundle` + SHA-256 manifest) into Dev/Stg/Prd
+(`v2` adds `bundling: { bundleAwsSDK: true }` to `event-driven-agent`'s trigger Lambda because CDK flag
+`sdkV3ExcludeSmithyPackages` omits `@smithy/*`). Deployed to management and tooling (`verify:phase8` 14/14).
+
+Promotion and e2e (2026-12-07): Deployer provisioned `governed-mcp`, `user-context-agent` and `event-driven-agent` from
+`lz-agentcore-starter` in `team-a-tooling`. All three ran `Source -> Package -> Dev`; `governed-mcp` promoted through
+manual approvals to `team-a-stg` and `team-a-prd`. `team-a-stg` and `team-a-prd` have AWS's new-account `0.0` limit on
+`Total Agents per Account` (`L-F4575653`), `Endpoints per Agent` (`L-9B442722`) and `Versions per Agent` (`L-61A3A6D8`)
+(`team-a-dev` has `100 / 3 / 1000`), so Runtime deploys are proven in `team-a-dev` and quota-free `governed-mcp` in
+`team-a-prd`. `verify:agentcore:e2e` passed 14/14: VPC and PUBLIC-Runtime SCP denies, `scan:agentcore` flagging and
+clearing a non-compliant tool resource policy, P1–P3 happy paths and direct/unpermitted denials in `team-a-dev`, and P1
+happy path + direct/unpermitted denials in `team-a-prd`. On initial product creation, CodePipeline can start `Package`
+seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `DependsOn` on build role policies).
 
 ## Lessons for Phase 1
 

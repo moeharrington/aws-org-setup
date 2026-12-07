@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -12,6 +13,7 @@ import {
   CognitoIdentityProviderClient,
   InitiateAuthCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
+import { AddPermissionCommand, InvokeCommand, LambdaClient, RemovePermissionCommand } from '@aws-sdk/client-lambda';
 import { PublishCommand, SNSClient } from '@aws-sdk/client-sns';
 import {
   CloudFormationClient,
@@ -83,15 +85,47 @@ describe(`Controls (${ACCOUNT})`, () => {
     }));
     assert.match(reason, /service control policy/i);
   });
+
+  test('scan:agentcore flags a non-compliant tool resource policy and clears once removed', async () => {
+    const lambda = new LambdaClient({ region, credentials: admin });
+    const { Account: account } = await new STSClient({ region, credentials: admin }).send(new GetCallerIdentityCommand({}));
+    const sid = 'e2e-noncompliant-fixture';
+    const runScan = () => execFileSync('npm', ['run', '--silent', 'scan:agentcore'], { encoding: 'utf8' });
+
+    await lambda.send(
+      new AddPermissionCommand({
+        FunctionName: outputs[P1].ToolFunctionName,
+        StatementId: sid,
+        Action: 'lambda:InvokeFunction',
+        Principal: account!,
+      }),
+    );
+    try {
+      let report = runScan();
+      // Lambda tool evaluations run ~26s of serial IAM simulations; fast HTTP targets can advance evaluation time first.
+      for (let i = 0; !report.includes(sid) && i < 2; i++) {
+        await sleep(60_000);
+        report = runScan();
+      }
+      assert.match(report, /NON_COMPLIANT lz-agentcore-ac03-tool-invokers GatewayTarget governed-mcp-tools-.*e2e-noncompliant-fixture/);
+    } finally {
+      await lambda.send(new RemovePermissionCommand({ FunctionName: outputs[P1].ToolFunctionName, StatementId: sid })).catch(() => {});
+      await sleep(60_000);
+      runScan();
+    }
+  });
 });
 
 describe(`P1 governed MCP service (${ACCOUNT})`, () => {
-  test('an approved client lists and calls the inventory tool', async () => {
+  test('an approved client lists and calls the inventory tool, and cannot invoke the tool Lambda directly', async () => {
     const client = await assumeRole({ RoleArn: outputs[P1].ClientRoleArn, RoleSessionName: 'agentcore-e2e-client' }, admin);
     const session = await mcp(outputs[P1].GatewayUrl, client);
     const tools = (await session.listTools()).body.result.tools.map((t: { name: string }) => t.name);
     assert.deepEqual(tools, ['inventory___get_inventory']);
     assert.deepEqual(toolResult(await session.callTool('inventory___get_inventory', { item: 'widget' })), { item: 'widget', quantity: 12 });
+    const directTool = () =>
+      new LambdaClient({ region, credentials: client }).send(new InvokeCommand({ FunctionName: outputs[P1].ToolFunctionName, Payload: '{}' }));
+    assert.equal(await errorName(directTool), 'AccessDeniedException');
   });
 
   test('a caller with IAM access to the gateway but no policy is denied', async () => {
@@ -192,5 +226,23 @@ describe(`P3 event-driven agent (${ACCOUNT})`, () => {
 
   test('the Runtime rejects direct invocation, even by an administrator', async () => {
     assert.equal(await invokeRuntimeDirectly(admin, outputs[P3].RuntimeArn), 'AccessDeniedException');
+  });
+});
+
+describe('P1 governed MCP service promoted to team-a-prd', () => {
+  test('an approved client lists and calls the inventory tool in prd, and direct or unpermitted calls fail', async () => {
+    const { admin: prdAdmin, outputs: prdOutputs } = await starterContext('team-a-prd', [P1]);
+    const client = await assumeRole({ RoleArn: prdOutputs[P1].ClientRoleArn, RoleSessionName: 'agentcore-e2e-prd-client' }, prdAdmin);
+    const session = await mcp(prdOutputs[P1].GatewayUrl, client);
+    const tools = (await session.listTools()).body.result.tools.map((t: { name: string }) => t.name);
+    assert.deepEqual(tools, ['inventory___get_inventory']);
+    assert.deepEqual(toolResult(await session.callTool('inventory___get_inventory', { item: 'gizmo' })), { item: 'gizmo', quantity: 5 });
+
+    const directTool = () =>
+      new LambdaClient({ region, credentials: client }).send(new InvokeCommand({ FunctionName: prdOutputs[P1].ToolFunctionName, Payload: '{}' }));
+    assert.equal(await errorName(directTool), 'AccessDeniedException');
+
+    const unpermitted = await mcp(prdOutputs[P1].GatewayUrl, prdAdmin);
+    assert.equal(toolResult(await unpermitted.callTool('inventory___get_inventory', { item: 'gizmo' })), undefined);
   });
 });
