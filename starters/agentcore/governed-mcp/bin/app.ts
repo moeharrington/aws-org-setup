@@ -40,6 +40,7 @@ gateway.addLambdaTool('inventory', {
 const client = new iam.Role(stack, 'Client', { assumedBy: new iam.AccountRootPrincipal() });
 gateway.grantInvoke(client);
 gateway.permitRoles('inventory-readers', 'inventory', ['get_inventory'], [client]);
+gateway.forbidPromptAttacks('inventory-guardrail', 'inventory', ['get_inventory'], ['context.input.item']);
 
 new CfnOutput(stack, 'GatewayUrl', { value: gateway.url });
 new CfnOutput(stack, 'ClientRoleArn', { value: client.roleArn });

@@ -41,7 +41,14 @@ const managementAccount = config.managementAccountId;
 const bucket = logBucketName(config);
 const topicArn = `arn:aws:sns:${region}:${managementAccount}:${ALERTS_TOPIC_NAME}`;
 const trailArn = `arn:aws:cloudtrail:${region}:${managementAccount}:trail/${ORGANIZATION_TRAIL_NAME}`;
-const ruleNames = ['lz-root-activity', 'lz-root-access', 'lz-audit-tampering', 'lz-organization-changes', 'lz-access-analyzer-findings'];
+const ruleNames = [
+  'lz-root-activity',
+  'lz-root-access',
+  'lz-audit-tampering',
+  'lz-organization-changes',
+  'lz-access-analyzer-findings',
+  'lz-agentcore-security-changes',
+];
 
 const organizations = new OrganizationsClient({ region });
 const cloudformation = new CloudFormationClient({ region });
@@ -250,12 +257,12 @@ describe('phase 3: security baseline', () => {
   });
 
   describe('security alerts', () => {
-    test('alerts topic lets EventBridge publish only from this account', async () => {
+    test('alerts topic lets EventBridge publish only from this organization', async () => {
       const { Attributes } = await sns.send(new GetTopicAttributesCommand({ TopicArn: topicArn }));
       const statements: Record<string, any>[] = JSON.parse(Attributes!.Policy!).Statement;
       const grant = statements.find((s) => s.Effect === 'Allow' && s.Principal?.Service === 'events.amazonaws.com');
       assert.ok(grant, 'no events.amazonaws.com grant');
-      assert.equal(grant.Condition?.StringEquals?.['aws:SourceAccount'], managementAccount);
+      assert.equal(grant.Condition?.StringEquals?.['aws:SourceOrgID'], organizationId);
     });
 
     test('every rule is enabled and targets only the alerts topic', async () => {

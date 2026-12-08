@@ -1,7 +1,9 @@
 // Checks that must pass before a deploy: irreversible settings, upstream drift, size limits and config logic.
 // Deployed behavior is covered by the live suites in test/integration, test/e2e and the verify:agentcore:* commands.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { App } from 'aws-cdk-lib';
@@ -10,6 +12,7 @@ import { parse as parseYaml } from 'yaml';
 import { agentCoreConfig } from '../../config/agentcore';
 import { CDK_QUALIFIER, accountAssignments, landingZoneConfig } from '../../config/landing-zone';
 import { CHECKS } from '../../lib/agentcore-evaluator/handler';
+import { AGENTCORE_DEPLOY_BUILDSPEC, AGENTCORE_ZIP_PACKAGE_BUILDSPEC } from '../../lib/catalog/pipeline-product';
 import { PERMISSION_SETS } from '../../lib/identity-center-stack';
 import { buildLandingZone } from '../../lib/landing-zone';
 import { CATALOG_PRODUCTS, PRODUCT_SNAPSHOT_DIRECTORY } from '../../lib/service-catalog-stack';
@@ -149,5 +152,43 @@ test('locked catalog product versions have snapshots without synthesis metadata'
     const [file] = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY).filter((f) => f.endsWith(suffix));
     assert.ok(file, `snapshot for ${key}`);
     assert.doesNotMatch(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, file), 'utf8'), /aws:cdk:path|CDKMetadata/, key);
+  }
+});
+
+test('AgentCore Package and Deploy buildspecs block non-compliant templates and tampered artifacts', () => {
+  const [, cdkJsonCheck, , , templateCheck, manifestWrite] = AGENTCORE_ZIP_PACKAGE_BUILDSPEC.phases.build.commands;
+  const [manifestVerify] = AGENTCORE_DEPLOY_BUILDSPEC.phases.build.commands;
+  const sh = (cmd: string, cwd: string, env: Record<string, string> = {}) =>
+    spawnSync('/bin/sh', ['-c', cmd], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
+
+  const dir = mkdtempSync(join(tmpdir(), 'pkg-gate-'));
+  try {
+    mkdirSync(join(dir, 'cdk.out'), { recursive: true });
+    mkdirSync(join(dir, 'agent', '_bundle'), { recursive: true });
+    writeFileSync(join(dir, 'cdk.json'), JSON.stringify({ context: { '@aws-cdk/core:bootstrapQualifier': 'lz' } }));
+    assert.notEqual(sh(cdkJsonCheck, dir).status, 0, 'missing permissionsBoundary must fail');
+
+    writeFileSync(
+      join(dir, 'cdk.json'),
+      JSON.stringify({ context: { '@aws-cdk/core:bootstrapQualifier': 'lz', '@aws-cdk/core:permissionsBoundary': { name: 'lz-workload-boundary' } } }),
+    );
+    assert.equal(sh(cdkJsonCheck, dir).status, 0);
+
+    for (const bad of [
+      { Resources: { V: { Type: 'AWS::EC2::VPC' } } },
+      { Resources: { R: { Type: 'AWS::BedrockAgentCore::Runtime', Properties: { NetworkConfiguration: { NetworkMode: 'PUBLIC' } } } } },
+      { Resources: { G: { Type: 'AWS::BedrockAgentCore::Gateway', Properties: {} } } },
+    ]) {
+      writeFileSync(join(dir, 'cdk.out', 'App.template.json'), JSON.stringify(bad));
+      assert.notEqual(sh(templateCheck, dir).status, 0);
+    }
+
+    writeFileSync(join(dir, 'agent', '_bundle', 'main.py'), 'print(1)\n');
+    assert.equal(sh(manifestWrite, dir, { COMMIT_ID: 'abc123' }).status, 0);
+    assert.equal(sh(manifestVerify, dir, { COMMIT_ID: 'abc123' }).status, 0);
+    writeFileSync(join(dir, 'agent', '_bundle', 'main.py'), 'print(2)\n');
+    assert.notEqual(sh(manifestVerify, dir, { COMMIT_ID: 'abc123' }).status, 0, 'tampered bundle must fail deploy');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

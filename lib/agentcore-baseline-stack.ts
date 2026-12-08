@@ -15,7 +15,7 @@ import {
   configBucketName,
   type AgentCoreConfig,
 } from '../config/agentcore';
-import type { LandingZoneConfig } from '../config/landing-zone';
+import { WORKLOAD_BOUNDARY_NAME, type LandingZoneConfig } from '../config/landing-zone';
 
 const sub = (value: string) => ({ 'Fn::Sub': value });
 const accountArn = (service: string, resource: string) =>
@@ -107,6 +107,82 @@ export function agentCoreBaselineTemplate(config: LandingZoneConfig): Record<str
             {
               PolicyName: 'evaluate-agentcore-rules',
               PolicyDocument: { Version: '2012-10-17', Statement: CONFIG_EVALUATOR_STATEMENTS },
+            },
+          ],
+        },
+      },
+      AgentCoreEventForwarderRole: {
+        Type: 'AWS::IAM::Role',
+        Properties: {
+          RoleName: 'lz-config-events-forwarder',
+          Description: 'Landing zone: forwards member AgentCore and Config security events to the management default bus',
+          PermissionsBoundary: sub(`arn:\${AWS::Partition}:iam::\${AWS::AccountId}:policy/${WORKLOAD_BOUNDARY_NAME}`),
+          AssumeRolePolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [{ Effect: 'Allow', Principal: { Service: 'events.amazonaws.com' }, Action: 'sts:AssumeRole' }],
+          },
+          Policies: [
+            {
+              PolicyName: 'put-management-events',
+              PolicyDocument: {
+                Version: '2012-10-17',
+                Statement: [
+                  {
+                    Effect: 'Allow',
+                    Action: 'events:PutEvents',
+                    Resource: sub(`arn:\${AWS::Partition}:events:${config.homeRegion}:${config.managementAccountId}:event-bus/default`),
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      AgentCoreSecurityChangesRule: {
+        Type: 'AWS::Events::Rule',
+        Properties: {
+          Name: 'lz-agentcore-security-changes',
+          Description: 'Landing zone: AgentCore policy, resource-policy, gateway or Runtime mutations and Config recorder tampering',
+          State: 'ENABLED',
+          EventPattern: {
+            'detail-type': ['AWS API Call via CloudTrail'],
+            detail: {
+              $or: [
+                {
+                  eventSource: ['bedrock-agentcore.amazonaws.com'],
+                  eventName: [
+                    'CreateGateway',
+                    'UpdateGateway',
+                    'DeleteGateway',
+                    'CreateAgentRuntime',
+                    'UpdateAgentRuntime',
+                    'DeleteAgentRuntime',
+                    'PutResourcePolicy',
+                    'DeleteResourcePolicy',
+                    'CreatePolicy',
+                    'UpdatePolicy',
+                    'DeletePolicy',
+                    'DeletePolicyEngine',
+                  ],
+                },
+                {
+                  eventSource: ['config.amazonaws.com'],
+                  eventName: [
+                    'StopConfigurationRecorder',
+                    'DeleteConfigurationRecorder',
+                    'DeleteDeliveryChannel',
+                    'PutConfigurationRecorder',
+                    'PutDeliveryChannel',
+                  ],
+                },
+              ],
+            },
+          },
+          Targets: [
+            {
+              Id: 'ManagementDefaultBus',
+              Arn: sub(`arn:\${AWS::Partition}:events:${config.homeRegion}:${config.managementAccountId}:event-bus/default`),
+              RoleArn: { 'Fn::GetAtt': ['AgentCoreEventForwarderRole', 'Arn'] },
             },
           ],
         },

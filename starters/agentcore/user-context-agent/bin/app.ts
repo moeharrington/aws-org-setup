@@ -156,10 +156,12 @@ users.permitScope('agent-users', 'agent', [INVOKE_AGENT], AGENTS_API.scope);
 
 const outputs = {
   GatewayUrl: users.url,
+  UserToolsGatewayUrl: userTools.url,
   AgentTarget: 'agent',
   RuntimeArn: runtime.arn,
   UserPoolId: userPool.userPoolId,
   UserClientId: userClient.userPoolClientId,
   UsersGroup: USERS_GROUP,
+  TokenExchangeLogGroup: exchange.logGroup.logGroupName,
 };
 for (const [id, value] of Object.entries(outputs)) new CfnOutput(stack, id, { value });

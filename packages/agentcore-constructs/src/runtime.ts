@@ -6,7 +6,7 @@ import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
-import { accountVpc } from './account-vpc';
+import { accountRuntimeSecurityGroup, accountVpc } from './account-vpc';
 
 /** Every action that invokes a Runtime; the resource policy denies all of them to anyone but the allowed gateways. */
 export const RUNTIME_INVOKE_ACTIONS = [
@@ -62,6 +62,7 @@ export class AgentRuntime extends Construct {
       networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(this, {
         vpc: props.vpc ?? accountVpc(this),
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+        ...(props.vpc ? {} : { securityGroups: [accountRuntimeSecurityGroup(this)] }),
       }),
       environmentVariables: props.environmentVariables,
       requestHeaderConfiguration: props.allowlistedHeaders ? { allowlistedHeaders: props.allowlistedHeaders } : undefined,

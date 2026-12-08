@@ -161,3 +161,50 @@ can only test what dev exposes publicly (e.g. an HTTPS endpoint with a known URL
   keeps the repository; ask the platform team to delete it.
 - **Costs:** Viewers and Deployers see each account's costs under **Billing and Cost Management** and in
   **Cost Explorer**. Each account has a $10/month budget ($40 for team-a-dev) that alerts the platform team.
+
+## 7. AgentCore patterns and operations
+
+In AgentCore-enabled teams (`config/agentcore.ts`), Deployers provision **lz-agentcore-starter** in `<team>-tooling`
+and **lz-vpc-endpoints** in workload accounts that run Python Runtimes.
+
+| Pattern (`Pattern` parameter) | Use when | Supported profile & boundaries |
+| --- | --- | --- |
+| `governed-mcp` (P1) | Publishing approved read-only tools to agent or IDE callers | IAM-authenticated MCP Gateway (`ENFORCE`), Cedar `permitRoles`, prompt-attack guardrail (`forbidPromptAttacks`), Lambda tool with no resource policy. Publishes tools only (no prompts/resources/sampling). |
+| `user-context-agent` (P2) | Interactive agent where tool/data access depends on the signed-in user | Cognito user pool in `us-east-1` with separate resource-server audiences; `Users` HTTP Gateway exchanges user tokens (secret in Secrets Manager) into `UserTools` MCP Gateway tokens; request interceptor injects `sub` into an unforgeable header checked by the tool. |
+| `event-driven-agent` (P3) | Approved SNS events starting bounded work under an application identity | SNS → Trigger Lambda (schema validation, DynamoDB idempotency/status table `event-driven-agent-status`, 7-day TTL, SQS DLQ `event-driven-agent-dlq`) → IAM HTTP Gateway → VPC Python 3.13 Runtime → IAM MCP Gateway → Lambda tool. |
+
+### Network, packaging, and promotion
+
+- **One platform VPC per account:** `lz-<team>-network` provisions `lz-vpc` (isolated subnets, free S3 gateway endpoint,
+  shared Runtime security group `/lz/network/runtime-security-group-id`). Teams cannot create or alter VPCs
+  (`lz-network-guardrails`). For P2/P3 Runtimes, provision **lz-vpc-endpoints** (`BedrockRuntime` + `AgentCoreGateway`,
+  ~$7/month each; `Logs` optional) from `lz-account-services`.
+- **Deterministic ZIP promotion:** `lz-agentcore-starter` adds a platform-owned **Package** stage before **Dev** that
+  validates `cdk.json` and synthesized templates (rejecting team VPCs, non-VPC Runtimes, and unguarded Gateways), builds
+  `agent/_bundle` once per commit, and writes `release-manifest.json` (`commitId` + `agentBundleSha256`), verified by
+  every deploy stage before `cdk deploy`.
+- **Sub-account Runtime quota note:** AWS sets `Total Agents per Account` (`L-F4575653`) to `0.0` on newly created
+  sub-accounts until raised by AWS Support; `governed-mcp` is unaffected, while P2/P3 Runtime stages require a non-zero
+  quota in the target account.
+
+### Upgrading, rollback, incident response, and retention
+
+- **Catalog & library upgrades:** updating a provisioned **lz-agentcore-starter** product updates only the delivery
+  pipeline (e.g. `v2` → `v3`); CodeCommit `Code.S3` runs only on initial repository creation, so team commits are never
+  overwritten. To adopt a new `@lz/agentcore-constructs` tarball, copy the new `.tgz` into `vendor/`, run
+  `npm install --package-lock-only`, and push to `main`.
+- **Rollback & disable/revoke:** re-run a prior pipeline execution or revert the commit on `main` to roll back. For
+  immediate containment, remove or forbid the caller in the gateway's `PolicyEngine` (takes effect in ~1–3s) or rotate
+  the P2 `ExchangeClientSecret` in Secrets Manager (`UpdateSecret` / redeploy).
+- **DLQ replay (P3):** failed trigger invocations record `status = FAILED` in `event-driven-agent-status` and land on
+  `event-driven-agent-dlq`. After fixing the cause, republish the inner SNS `Message` payload to `event-driven-agent-events`;
+  `ConditionExpression` (`attribute_not_exists(id) OR status = FAILED`) allows `FAILED` items to re-run while skipping
+  `IN_PROGRESS` and `SUCCEEDED` duplicates.
+- **Compliance & telemetry:** `lz-agentcore-security-changes` in each enabled account forwards AgentCore control-plane
+  and Config-recorder CloudTrail mutations to `lz-alerts`. Run `npm run scan:agentcore` from management (`lz-admin`) to
+  evaluate AC-01, AC-02, AC-03, and AC-06 across enabled accounts.
+- **Retention & budgets:** PoC defaults use 3-day Config/CloudTrail retention, 7-day gateway/Lambda/DynamoDB TTL
+  retention, and $10/$40 monthly budgets (alerts, not hard caps). Confirm production log retention and budget sizing
+  before wider workload onboarding. Terminate `lz-agentcore-starter` to delete the pipeline while retaining the
+  repository; workload stacks and Runtime log groups (`/aws/bedrock-agentcore/runtimes/*`) are deleted in the target
+  account.

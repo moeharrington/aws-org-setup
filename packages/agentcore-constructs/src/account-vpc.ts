@@ -19,3 +19,9 @@ export function accountVpc(scope: Construct, availabilityZones: string[] = ['us-
   }
   return vpc;
 }
+
+/** Platform-owned outbound security group for AgentCore Runtimes; stays in the account network so stack deletes never stall on AWS-owned Runtime ENIs. */
+export function accountRuntimeSecurityGroup(scope: Construct): ec2.ISecurityGroup {
+  const id = ssm.StringParameter.valueForStringParameter(scope, '/lz/network/runtime-security-group-id');
+  return ec2.SecurityGroup.fromSecurityGroupId(scope, 'AccountRuntimeSg', id, { mutable: false });
+}

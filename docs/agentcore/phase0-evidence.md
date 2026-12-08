@@ -308,6 +308,26 @@ clearing a non-compliant tool resource policy, P1–P3 happy paths and direct/un
 happy path + direct/unpermitted denials in `team-a-prd`. On initial product creation, CodePipeline can start `Package`
 seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `DependsOn` on build role policies).
 
+## Pass 2 Harden (2026-12-07)
+
+- **Shared Runtime security group:** `lz-team-a-network` adds `RuntimeSecurityGroup` (`/lz/network/runtime-security-group-id`),
+  used by `AgentRuntime` so Runtimes never create stack-owned security groups. Migrating existing Runtimes off their old
+  per-stack SGs took 3 CloudFormation cleanup retries (~55 min) because AgentCore retains immutable historical Runtime
+  versions referencing the old SG (no `DeleteAgentRuntimeVersion` API); subsequent deploys on the shared SG finish in ~1.5 min.
+- **P1/P2/P3 hardening & guardrails:** `AgentGateway.forbidPromptAttacks` (`PolicyValidationMode.IGNORE_ALL_FINDINGS`
+  so Cedar's static analyzer accepts `principal` forbids on IAM gateways) blocks prompt-injection arguments in `dev` and
+  `prd`. `RecordsTool` redacts propagated headers from logs; `TokenExchangeInterceptor` logs contain no tokens or
+  passwords. `event-driven-agent` adds schema validation, DynamoDB status/idempotency store (`event-driven-agent-status`,
+  7-day TTL, conditional reclaim of `FAILED` items), `retryAttempts: 1` and SQS DLQ (`event-driven-agent-dlq`).
+- **Pipeline, catalog lifecycle & telemetry:** `lz-pipeline` v3 and `lz-agentcore-starter` v3–v5 add build-role
+  `DependsOn`, mandatory platform `Package` validation (rejecting missing `permissionsBoundary`, team VPCs, non-VPC
+  Runtimes, and unguarded Gateways; `Deployer` denied `codebuild:UpdateProject`), and `release-manifest.json` SHA-256
+  verification in every deploy stage (`pre-deploy.test.ts` 16/16). Updating provisioned `lz-agentcore-starter` products
+  preserves repository commits; terminating `lz-repository` v2 retains the repository. `lz-agentcore-security-changes`
+  in enabled accounts forwards AgentCore/Config CloudTrail mutations via `lz-config-events-forwarder` to management's
+  default bus -> `lz-alerts`. Operations, upgrade, DLQ replay, rollback, and retention procedures documented in
+  `README.md`. Expanded `verify:agentcore:e2e` passed 20/20 across `team-a-dev`, `team-a-tooling`, and `team-a-prd`.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

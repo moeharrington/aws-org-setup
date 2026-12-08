@@ -283,12 +283,12 @@ Breadth first: every piece exists and works on the happy path plus the key denia
 
 ### Pass 2 Harden
 
-- [ ] Failure paths from [section 10](#10-tests-and-evidence-required): expired or wrong-audience tokens, forged context, unauthorized tools, malformed input; added to the e2e suite.
-- [ ] P3 input validation, idempotency, status, DLQ and replay; duplicate events don't duplicate effects.
-- [ ] Pipeline: mandatory validation outside team source, failed-check blocking, promotion integrity (same artifact hash in every stage).
-- [ ] Catalog lifecycle: updates preserve team commits, upgrade instructions, termination and retention.
-- [ ] Telemetry: change alerts, redaction, guardrail behavior on the configured fields.
-- [ ] Operations: compatibility and migration notes, disable/revoke, rollback, secret rotation, dependency updates, data retention, production retention and budgets, and a bounded first adoption.
+- [x] Failure paths from [section 10](#10-tests-and-evidence-required): expired or wrong-audience tokens, forged context, unauthorized tools, malformed input; added to the e2e suite. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#pass-2-harden-2026-12-07).)
+- [x] P3 input validation, idempotency, status, DLQ and replay; duplicate events don't duplicate effects.
+- [x] Pipeline: mandatory validation outside team source, failed-check blocking, promotion integrity (same artifact hash in every stage).
+- [x] Catalog lifecycle: updates preserve team commits, upgrade instructions, termination and retention.
+- [x] Telemetry: change alerts, redaction, guardrail behavior on the configured fields.
+- [x] Operations: compatibility and migration notes, disable/revoke, rollback, secret rotation, dependency updates, data retention, production retention and budgets, and a bounded first adoption. (Documented in [README.md](README.md#7-agentcore-patterns-and-operations).)
 
 **Exit:** owners accept support and migration responsibilities and the supported scope is accurately represented in the catalog.
 

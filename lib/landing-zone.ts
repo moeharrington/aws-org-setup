@@ -37,8 +37,10 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     env,
     tags,
     config,
+    organizationId: organization.organization.attrId,
     description: 'Landing zone: alerts topic, organization budget, cost anomaly detection',
   });
+  costAlerts.addStackDependency(organization);
 
   const accounts = new AccountsStack(app, 'lz-accounts', {
     env,
@@ -127,8 +129,10 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
       terminationProtection: true,
       description: 'Landing zone: AWS Config prerequisites in AgentCore-enabled accounts',
     });
-    // Service-managed StackSets need StackSets trusted access.
+    // Service-managed StackSets need StackSets trusted access; event forwarder needs the workload boundary and bus policy.
     agentCoreBaseline.addStackDependency(organizationServices);
+    agentCoreBaseline.addStackDependency(workloadBaseline);
+    agentCoreBaseline.addStackDependency(securityBaseline);
     serviceCatalog.addStackDependency(agentCoreBaseline);
 
     agentCoreCompliance = new AgentCoreComplianceStack(app, 'lz-agentcore-compliance', {

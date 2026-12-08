@@ -14,6 +14,7 @@ import {
 
 export interface CostAlertsStackProps extends StackProps {
   readonly config: LandingZoneConfig;
+  readonly organizationId: string;
 }
 
 /** Shared alerts topic (cost and security alerts), organization-wide monthly budget and cost anomaly detection. */
@@ -22,7 +23,7 @@ export class CostAlertsStack extends Stack {
 
   constructor(scope: Construct, id: string, props: CostAlertsStackProps) {
     super(scope, id, props);
-    const { config } = props;
+    const { config, organizationId } = props;
 
     // Budgets and Cost Anomaly Detection can't publish to topics encrypted with the AWS managed SNS key.
     this.alertsTopic = new Topic(this, 'AlertsTopic', {
@@ -32,7 +33,7 @@ export class CostAlertsStack extends Stack {
     });
     this.alertsTopic.addSubscription(new EmailSubscription(config.alertEmail));
 
-    for (const service of ['budgets.amazonaws.com', 'costalerts.amazonaws.com', 'events.amazonaws.com']) {
+    for (const service of ['budgets.amazonaws.com', 'costalerts.amazonaws.com']) {
       this.alertsTopic.addToResourcePolicy(
         new PolicyStatement({
           sid: `Allow-${service.split('.')[0]}`,
@@ -43,6 +44,15 @@ export class CostAlertsStack extends Stack {
         }),
       );
     }
+    this.alertsTopic.addToResourcePolicy(
+      new PolicyStatement({
+        sid: 'Allow-events',
+        principals: [new ServicePrincipal('events.amazonaws.com')],
+        actions: ['sns:Publish'],
+        resources: [this.alertsTopic.topicArn],
+        conditions: { StringEquals: { 'aws:SourceOrgID': organizationId } },
+      }),
+    );
 
     const thresholds: Array<{ type: 'ACTUAL' | 'FORECASTED'; percent: number }> = [
       { type: 'ACTUAL', percent: 50 },

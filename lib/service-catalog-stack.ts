@@ -41,16 +41,16 @@ export const CATALOG_PRODUCTS = {
   },
   pipeline: {
     name: 'lz-pipeline',
-    version: 'v2',
-    previousVersions: ['v1'],
+    version: 'v3',
+    previousVersions: ['v1', 'v2'],
     description:
       'CI/CD for a repository with a CDK app: Dev on push, Stg and Prd after approval, optional check stages. ' +
       'Terminating the product deletes the pipeline only.',
   },
   agentCoreStarter: {
     name: 'lz-agentcore-starter',
-    version: 'v2',
-    previousVersions: ['v1'],
+    version: 'v5',
+    previousVersions: ['v1', 'v2', 'v3', 'v4'],
     description:
       'AgentCore starter (governed-mcp, user-context-agent, event-driven-agent): seeds a retained repository with ' +
       '@lz/agentcore-constructs and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs lz-vpc-endpoints for Runtimes.',

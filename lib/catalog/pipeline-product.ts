@@ -32,9 +32,13 @@ export const DEPLOY_BUILDSPEC = {
   },
 };
 
+const BUNDLE_HASH_EXPRESSION =
+  "const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}";
+
 /**
- * Unprivileged AgentCore ZIP packaging stage: validates TypeScript and pre-packages any Python Runtime wheels once per
- * commit (`agent/_bundle`), recording the SHA-256 so Dev, Stg and Prd deploy identical Python bytes.
+ * Unprivileged AgentCore ZIP packaging and mandatory platform contract validation stage: runs outside editable team
+ * buildspecs, validates `cdk.json` boundary/qualifier and synthesizes templates to reject non-compliant resources before
+ * Dev, and pre-packages Python Runtime wheels once per commit (`agent/_bundle`) with a SHA-256 manifest.
  */
 export const AGENTCORE_ZIP_PACKAGE_BUILDSPEC = {
   version: 0.2,
@@ -43,13 +47,30 @@ export const AGENTCORE_ZIP_PACKAGE_BUILDSPEC = {
     build: {
       commands: [
         'npm run typecheck',
+        'node -e "const c=JSON.parse(require(\'fs\').readFileSync(\'cdk.json\',\'utf8\')).context||{};if(c[\'@aws-cdk/core:bootstrapQualifier\']!==\'lz\'||c[\'@aws-cdk/core:permissionsBoundary\']?.name!==\'lz-workload-boundary\')throw new Error(\'cdk.json must keep qualifier lz and boundary lz-workload-boundary\');"',
         'if [ -f agent/requirements.txt ]; then python3 -m pip install --quiet --disable-pip-version-check --no-compile --platform manylinux2014_aarch64 --python-version 3.13 --implementation cp --only-binary=:all: --target agent/_bundle -r agent/requirements.txt && cp agent/*.py agent/_bundle/ && find agent/_bundle -exec touch -d 1980-01-01T00:00:00Z {} +; fi',
-        'node -e "const fs=require(\'fs\'),crypto=require(\'crypto\');const h=crypto.createHash(\'sha256\');if(fs.existsSync(\'agent/_bundle\')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+\'/\'+e.name;e.isDirectory()?walk(p):h.update(p+\'\\0\').update(fs.readFileSync(p));}};walk(\'agent/_bundle\');}const m={commitId:process.env.COMMIT_ID||\'unknown\',agentBundleSha256:fs.existsSync(\'agent/_bundle\')?h.digest(\'hex\'):null};fs.writeFileSync(\'release-manifest.json\',JSON.stringify(m,null,2)+\'\\n\');console.log(JSON.stringify(m));"',
+        'LZ_TARGET_ACCOUNT=000000000000 LZ_REGION=us-east-1 LZ_STAGE=validate npx cdk synth --quiet',
+        'node -e "const fs=require(\'fs\');for(const f of fs.readdirSync(\'cdk.out\').filter(n=>n.endsWith(\'.template.json\'))){const r=Object.values(JSON.parse(fs.readFileSync(\'cdk.out/\'+f,\'utf8\')).Resources||{});for(const x of r){if(x.Type===\'AWS::EC2::VPC\')throw new Error(\'Workloads must use accountVpc(), not create VPCs\');if(x.Type===\'AWS::BedrockAgentCore::Runtime\'&&x.Properties?.NetworkConfiguration?.NetworkMode!==\'VPC\')throw new Error(\'Runtimes must use VPC mode\');if(x.Type===\'AWS::BedrockAgentCore::Gateway\'&&!x.Properties?.PolicyEngineConfiguration)throw new Error(\'Gateways must attach a PolicyEngine\');}}"',
+        `node -e "${BUNDLE_HASH_EXPRESSION}const m={commitId:process.env.COMMIT_ID||'unknown',agentBundleSha256:fs.existsSync('agent/_bundle')?h.digest('hex'):null};fs.writeFileSync('release-manifest.json',JSON.stringify(m,null,2)+'\\n');console.log(JSON.stringify(m));"`,
         'rm -rf node_modules cdk.out',
       ],
     },
   },
   artifacts: { files: ['**/*'] },
+};
+
+/** Deploy buildspec for packaged AgentCore releases: verifies `release-manifest.json` commit and `agent/_bundle` SHA-256 before deploying. */
+export const AGENTCORE_DEPLOY_BUILDSPEC = {
+  version: 0.2,
+  phases: {
+    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: ['npm ci'] },
+    build: {
+      commands: [
+        `node -e "${BUNDLE_HASH_EXPRESSION}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));"`,
+        'npx cdk deploy --all --require-approval never --progress events',
+      ],
+    },
+  },
 };
 
 /** Optional, team-defined steps (e.g. SAST before Dev, integration tests after Dev); empty skips the stage. */
@@ -188,17 +209,20 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
   });
 
   const startedProjects = CHECK_STAGES.map((c) => projectName(c.project));
+  const buildRoles: Role[] = [checksRole];
   let deployInputArtifact = 'Source';
   if (options.packageBuildSpec) {
     const packageRole = buildRole('PackageRole', 'Pipeline packaging: unprivileged build and packaged artifact output', [
       new PolicyStatement({ actions: ['s3:PutObject'], resources: [`${bucketArn}/*`] }),
     ]);
+    buildRoles.push(packageRole);
     const pkg = pipelineProject('PackageProject', 'package', packageRole, options.packageBuildSpec, { LZ_STAGE: 'package' });
     startedProjects.push(projectName('package'));
     deployInputArtifact = 'Packaged';
     stages.push({ name: 'Package', actions: [buildAction('Package', pkg.projectName, 1, 'Source', 'Packaged')] });
   }
 
+  const deploySpec = options.packageBuildSpec ? AGENTCORE_DEPLOY_BUILDSPEC : DEPLOY_BUILDSPEC;
   for (const env of PIPELINE_ENVIRONMENTS) {
     const targetAccount = resolveSsm(platformParameterName(`accounts/${env}`));
     const role = buildRole(`Deploy${capitalize(env)}Role`, `Pipeline ${env} deployment: only the CDK roles of the ${env} account`, [
@@ -207,7 +231,8 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
         resources: [`arn:${partition}:iam::${targetAccount}:role/cdk-${CDK_QUALIFIER}-*`],
       }),
     ]);
-    const deploy = pipelineProject(`Deploy${capitalize(env)}Project`, `deploy-${env}`, role, DEPLOY_BUILDSPEC, {
+    buildRoles.push(role);
+    const deploy = pipelineProject(`Deploy${capitalize(env)}Project`, `deploy-${env}`, role, deploySpec, {
       LZ_STAGE: env,
       LZ_TARGET_ACCOUNT: targetAccount,
       LZ_REGION: Aws.REGION,
@@ -216,7 +241,7 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
     const approval = {
       name: 'Approve',
       actionTypeId: { category: 'Approval', owner: 'AWS', provider: 'Manual', version: '1' },
-      configuration: { CustomData: `Deploy this commit to ${env}?` },
+      configuration: { CustomData: `Deploy #{SourceVariables.CommitId} to ${env}?` },
       runOrder: 1,
     };
     addStage({
@@ -267,6 +292,8 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
     stages: stages as CfnPipeline.StageDeclarationProperty[],
   });
   for (const dep of options.dependsOn ?? []) pipeline.addResourceDependency(dep);
+  // Wait for every build role's DefaultPolicy before V2 Pipeline auto-triggers its initial run on create.
+  for (const role of buildRoles) pipeline.node.addDependency(role);
 
   const triggerRole = new Role(stack, 'TriggerRole', {
     description: 'Starts the pipeline on pushes',

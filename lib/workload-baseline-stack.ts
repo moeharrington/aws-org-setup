@@ -474,9 +474,23 @@ export function networkBaselineTemplate(): Record<string, any> {
     Type: 'AWS::SSM::Parameter',
     Properties: { Name: platformParameterName(`network/${name}`), Type: 'String', Value: value, Description: description },
   });
+  resources.RuntimeSecurityGroup = {
+    Type: 'AWS::EC2::SecurityGroup',
+    Properties: {
+      GroupDescription: 'Landing zone: shared outbound HTTPS security group for AgentCore Runtimes',
+      VpcId: { Ref: 'Vpc' },
+      SecurityGroupEgress: [{ IpProtocol: 'tcp', FromPort: 443, ToPort: 443, CidrIp: '0.0.0.0/0', Description: 'HTTPS to VPC endpoints' }],
+      Tags: [{ Key: 'Name', Value: 'lz-agentcore-runtime' }],
+    },
+  };
   resources.VpcIdParameter = parameter('vpc-id', { Ref: 'Vpc' }, 'Landing zone: the account VPC');
   resources.VpcCidrParameter = parameter('vpc-cidr', { 'Fn::GetAtt': ['Vpc', 'CidrBlock'] }, 'Landing zone: CIDR of the account VPC');
   resources.SubnetIdsParameter = parameter('subnet-ids', { 'Fn::Join': [',', subnetIds] }, 'Landing zone: isolated subnets of the account VPC, comma-separated');
+  resources.RuntimeSecurityGroupParameter = parameter(
+    'runtime-security-group-id',
+    { 'Fn::GetAtt': ['RuntimeSecurityGroup', 'GroupId'] },
+    'Landing zone: shared security group for AgentCore Runtimes',
+  );
 
   resources.EndpointsLaunchRole = {
     Type: 'AWS::IAM::Role',

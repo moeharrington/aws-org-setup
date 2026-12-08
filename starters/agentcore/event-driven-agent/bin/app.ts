@@ -1,11 +1,14 @@
 import { join } from 'node:path';
 import { App, CfnOutput, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
+import * as destinations from 'aws-cdk-lib/aws-lambda-destinations';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
 
 // P3 event-driven agent. An SNS event starts a trigger Lambda, which calls the agent through an IAM ingress gateway
@@ -54,24 +57,40 @@ const ingress = new AgentGateway(stack, 'Ingress', { gatewayName: `${NAME}-ingre
 ingress.addRuntimeTarget('agent', runtime);
 
 const events = new sns.Topic(stack, 'Events', { topicName: `${NAME}-events` });
+const statusTable = new dynamodb.Table(stack, 'StatusTable', {
+  tableName: `${NAME}-status`,
+  partitionKey: { name: 'id', type: dynamodb.AttributeType.STRING },
+  billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+  timeToLiveAttribute: 'expiresAt',
+  removalPolicy: RemovalPolicy.DESTROY,
+});
+const dlq = new sqs.Queue(stack, 'DeadLetterQueue', {
+  queueName: `${NAME}-dlq`,
+  retentionPeriod: Duration.days(7),
+  enforceSSL: true,
+});
 const triggerLogs = logGroup('Trigger');
 const trigger = new NodejsFunction(stack, 'Trigger', {
   runtime: Runtime.NODEJS_22_X,
   architecture: Architecture.ARM_64,
   entry: join(__dirname, '..', 'trigger', 'index.mjs'),
-  environment: { INGRESS_GATEWAY_URL: ingress.url, AGENT_TARGET: 'agent' },
+  environment: { INGRESS_GATEWAY_URL: ingress.url, AGENT_TARGET: 'agent', STATUS_TABLE_NAME: statusTable.tableName },
   timeout: Duration.minutes(3),
-  retryAttempts: 0,
+  retryAttempts: 1,
+  onFailure: new destinations.SqsDestination(dlq),
   // `@aws-cdk/aws-lambda-nodejs:sdkV3ExcludeSmithyPackages` excludes `@smithy/*` unless bundled explicitly.
   bundling: { bundleAwsSDK: true },
   logGroup: triggerLogs,
 });
+statusTable.grantReadWriteData(trigger);
 events.addSubscription(new subscriptions.LambdaSubscription(trigger));
 ingress.grantInvoke(trigger);
 ingress.permitRoles('trigger', 'agent', [INVOKE_AGENT], [trigger.role!]);
 
 const outputs = {
   EventsTopicArn: events.topicArn,
+  StatusTableName: statusTable.tableName,
+  DeadLetterQueueUrl: dlq.queueUrl,
   TriggerLogGroup: triggerLogs.logGroupName,
   RuntimeArn: runtime.arn,
   ToolsGatewayUrl: tools.url,

@@ -1,6 +1,6 @@
 import { RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
-import type * as iam from 'aws-cdk-lib/aws-iam';
+import * as iam from 'aws-cdk-lib/aws-iam';
 import type { IFunction } from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
@@ -115,6 +115,32 @@ export class AgentGateway extends Construct {
   /** Allows JWT callers whose token carries the scope to call the target's actions. */
   permitScope(policyName: string, targetName: string, actions: string[], scope: string) {
     return this.permit(policyName, targetName, actions, 'OAuthUser', `principal.hasTag("scope") && principal.getTag("scope") like "*${scope}*"`);
+  }
+
+  /** Blocks prompt-injection or jailbreak attempts on the given field paths (`context.input.<arg>` or JSONPath `$.*`). */
+  forbidPromptAttacks(policyName: string, targetName: string, actions: string[], fieldPaths: string[], threshold = '0.4') {
+    const target = this.targets.get(targetName);
+    if (!target) throw new Error(`${this.node.path}: no target ${targetName}`);
+    this.gateway.role.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['bedrock:InvokeGuardrailChecks'], resources: ['*'] }));
+    const names = actions.map((action) => `AgentCore::Action::"${targetName}___${action}"`);
+    const action = names.length === 1 ? `action == ${names[0]}` : `action in [${names.join(', ')}]`;
+    const statement = `forbid(
+  principal,
+  ${action},
+  resource == AgentCore::Gateway::"${this.gateway.gatewayArn}"
+) when guardrails {
+  BedrockGuardrails::PromptAttack(["JAILBREAK", "PROMPT_INJECTION"], [${fieldPaths.join(', ')}]).maxConfidenceScore().greaterThan(decimal("${threshold}"))
+};`;
+    const policy = this.policyEngine.addPolicy(pascal(policyName), {
+      policyName: snake(`${this.gateway.gatewayName}-${policyName}`),
+      // Without an OAuthUser permit on an IAM gateway, Cedar's static analyzer flags `principal` forbid as overly restrictive.
+      validationMode: agentcore.PolicyValidationMode.IGNORE_ALL_FINDINGS,
+      statement: agentcore.PolicyStatement.fromCedar(statement),
+    });
+    // Guardrail clauses are only accepted in `definition.policy`; the L2 emits `definition.cedar`.
+    (policy.node.defaultChild as agentcore.CfnPolicy).definition = { policy: { statement } };
+    policy.node.addDependency(target);
+    return policy;
   }
 
   private permit(policyName: string, targetName: string, actions: string[], principal: string, condition: string) {

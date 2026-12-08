@@ -48,8 +48,8 @@ export async function signedPost(url: string, body: unknown, credentials: Creden
   return read(await retryReset(() => fetch(url, { method: 'POST', headers, body: signed.body })));
 }
 
-export async function bearerPost(url: string, body: unknown, token?: string) {
-  const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+export async function bearerPost(url: string, body: unknown, token?: string, extraHeaders: Record<string, string> = {}) {
+  const headers: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...extraHeaders };
   if (token) headers.authorization = `Bearer ${token}`;
   return read(await retryReset(() => fetch(url, { method: 'POST', headers, body: JSON.stringify(body) })));
 }
@@ -86,6 +86,7 @@ export async function mcp(url: string, credentials: Credentials) {
   };
   await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'agentcore-e2e', version: '1' } });
   return {
+    call,
     listTools: () => call('tools/list', {}),
     callTool: (name: string, args: object) => call('tools/call', { name, arguments: args }),
   };

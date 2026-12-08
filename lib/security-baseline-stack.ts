@@ -1,7 +1,7 @@
 import { Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
 import { CfnAnalyzer } from 'aws-cdk-lib/aws-accessanalyzer';
 import { CfnTrail } from 'aws-cdk-lib/aws-cloudtrail';
-import { Rule, type EventPattern } from 'aws-cdk-lib/aws-events';
+import { CfnEventBusPolicy, EventBus, Rule, type EventPattern } from 'aws-cdk-lib/aws-events';
 import { SnsTopic } from 'aws-cdk-lib/aws-events-targets';
 import { PolicyStatement, ServicePrincipal } from 'aws-cdk-lib/aws-iam';
 import { BlockPublicAccess, Bucket, BucketEncryption, ObjectLockRetention, ObjectOwnership } from 'aws-cdk-lib/aws-s3';
@@ -55,7 +55,7 @@ export const ROOT_ACCESS_EVENTS = {
 export class SecurityBaselineStack extends Stack {
   public readonly logBucket: Bucket;
   public readonly alertRules: Record<
-    'rootActivity' | 'rootAccess' | 'auditTampering' | 'organizationChanges' | 'accessAnalyzerFindings',
+    'rootActivity' | 'rootAccess' | 'auditTampering' | 'organizationChanges' | 'accessAnalyzerFindings' | 'agentCoreChanges',
     Rule
   >;
 
@@ -181,6 +181,50 @@ export class SecurityBaselineStack extends Stack {
         detailType: ['Access Analyzer Finding'],
         detail: { status: ['ACTIVE'] },
       }),
+      agentCoreChanges: rule('AgentCoreChanges', 'lz-agentcore-security-changes', 'AgentCore policy, gateway or Runtime mutations and Config recorder tampering', {
+        detailType: ['AWS API Call via CloudTrail'],
+        detail: {
+          $or: [
+            {
+              eventSource: ['bedrock-agentcore.amazonaws.com'],
+              eventName: [
+                'CreateGateway',
+                'UpdateGateway',
+                'DeleteGateway',
+                'CreateAgentRuntime',
+                'UpdateAgentRuntime',
+                'DeleteAgentRuntime',
+                'PutResourcePolicy',
+                'DeleteResourcePolicy',
+                'CreatePolicy',
+                'UpdatePolicy',
+                'DeletePolicy',
+                'DeletePolicyEngine',
+              ],
+            },
+            {
+              eventSource: ['config.amazonaws.com'],
+              eventName: [
+                'StopConfigurationRecorder',
+                'DeleteConfigurationRecorder',
+                'DeleteDeliveryChannel',
+                'PutConfigurationRecorder',
+                'PutDeliveryChannel',
+              ],
+            },
+          ],
+        },
+      }),
     };
+
+    // Member-account EventBridge rules forward AgentCore/Config CloudTrail events to the management default bus.
+    const defaultBus = EventBus.fromEventBusName(this, 'DefaultBus', 'default');
+    new CfnEventBusPolicy(this, 'AllowMemberEvents', {
+      eventBusName: defaultBus.eventBusName,
+      statementId: 'AllowOrganizationPutEvents',
+      action: 'events:PutEvents',
+      principal: '*',
+      condition: { type: 'StringEquals', key: 'aws:PrincipalOrgID', value: organizationId },
+    });
   }
 }
