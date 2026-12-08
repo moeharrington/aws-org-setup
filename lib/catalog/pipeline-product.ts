@@ -9,10 +9,15 @@ import type { ProductStackProps } from 'aws-cdk-lib/aws-servicecatalog';
 import type { Construct } from 'constructs';
 import {
   CDK_QUALIFIER,
+  CODEARTIFACT_DOMAIN_NAME,
+  CODEARTIFACT_NPM_SCOPE,
+  CODEARTIFACT_REPOSITORY_NAME,
   PIPELINE_ARTIFACT_BUCKET_NAME,
   PIPELINE_ENVIRONMENTS,
   PLATFORM_PARAMETER_PREFIX,
   WORKLOAD_BOUNDARY_NAME,
+  codeArtifactNpmHost,
+  landingZoneConfig,
   platformParameterName,
 } from '../../config/landing-zone';
 import { PlatformProductStack } from './platform-product-stack';
@@ -23,11 +28,17 @@ export const NODE_VERSION = 24;
 export const BUILD_LOG_RETENTION_DAYS = 7;
 export const BRANCH_NAME_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$';
 
+const CODEARTIFACT_HOST = codeArtifactNpmHost(landingZoneConfig.managementAccountId, '${AWS_REGION}');
+const NPM_INSTALL_COMMANDS = [
+  `CA_TOKEN=$(aws codeartifact get-authorization-token --domain ${CODEARTIFACT_DOMAIN_NAME} --domain-owner ${landingZoneConfig.managementAccountId} --query authorizationToken --output text) && npm config set ${CODEARTIFACT_NPM_SCOPE}:registry=https://${CODEARTIFACT_HOST} && npm config set //${CODEARTIFACT_HOST}:_authToken=$CA_TOKEN`,
+  'npm ci --no-progress',
+];
+
 /** Deploy stages run the repository's CDK app; the app takes its target from LZ_TARGET_ACCOUNT and LZ_REGION. */
 export const DEPLOY_BUILDSPEC = {
   version: 0.2,
   phases: {
-    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: ['npm ci'] },
+    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: NPM_INSTALL_COMMANDS },
     build: { commands: ['npx cdk deploy --all --require-approval never --progress events'] },
   },
 };
@@ -43,7 +54,7 @@ const BUNDLE_HASH_EXPRESSION =
 export const AGENTCORE_ZIP_PACKAGE_BUILDSPEC = {
   version: 0.2,
   phases: {
-    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: ['npm ci'] },
+    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: NPM_INSTALL_COMMANDS },
     build: {
       commands: [
         'npm run typecheck',
@@ -63,7 +74,7 @@ export const AGENTCORE_ZIP_PACKAGE_BUILDSPEC = {
 export const AGENTCORE_DEPLOY_BUILDSPEC = {
   version: 0.2,
   phases: {
-    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: ['npm ci'] },
+    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: NPM_INSTALL_COMMANDS },
     build: {
       commands: [
         `node -e "${BUNDLE_HASH_EXPRESSION}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));"`,
@@ -114,6 +125,26 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
       assumedBy: new ServicePrincipal('codebuild.amazonaws.com'),
     });
     role.addToPolicy(new PolicyStatement({ actions: ['s3:GetObject', 's3:GetObjectVersion'], resources: [`${bucketArn}/*`] }));
+    role.addToPolicy(
+      new PolicyStatement({
+        actions: [
+          'codeartifact:GetAuthorizationToken',
+          'codeartifact:GetRepositoryEndpoint',
+          'codeartifact:ReadFromRepository',
+        ],
+        resources: [
+          `arn:${partition}:codeartifact:${Aws.REGION}:${landingZoneConfig.managementAccountId}:domain/${CODEARTIFACT_DOMAIN_NAME}`,
+          `arn:${partition}:codeartifact:${Aws.REGION}:${landingZoneConfig.managementAccountId}:repository/${CODEARTIFACT_DOMAIN_NAME}/${CODEARTIFACT_REPOSITORY_NAME}`,
+        ],
+      }),
+    );
+    role.addToPolicy(
+      new PolicyStatement({
+        actions: ['sts:GetServiceBearerToken'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'sts:AWSServiceName': 'codeartifact.amazonaws.com' } },
+      }),
+    );
     for (const statement of extra) role.addToPolicy(statement);
     return role;
   };

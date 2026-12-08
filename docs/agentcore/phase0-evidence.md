@@ -328,6 +328,23 @@ seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `Depend
   default bus -> `lz-alerts`. Operations, upgrade, DLQ replay, rollback, and retention procedures documented in
   `README.md`. Expanded `verify:agentcore:e2e` passed 20/20 across `team-a-dev`, `team-a-tooling`, and `team-a-prd`.
 
+## Post-review catalog & CodeArtifact refinements (2026-12-08)
+
+- **Shared CodeArtifact registry (`lz-package-registry`):** management hosts CodeArtifact domain `lz` and repository
+  `packages` (AWS-managed KMS key, $0/month idle KMS cost; org-wide `aws:PrincipalOrgID` domain + repository policies).
+  `Viewer` and `Deployer` permission sets (`lz-identity-center`) and pipeline CodeBuild roles (`lz-pipeline` v4) have
+  read + `sts:GetServiceBearerToken` access. `@lz/agentcore-constructs@0.1.0` published via `npm run publish:constructs`;
+  all `vendor/*.tgz` tarballs removed from starters in favor of `.npmrc` (`@lz:registry=...`).
+- **Per-pattern catalog items & unbundled `lz-vpc-endpoint`:** replaced single `lz-agentcore-starter` with three
+  independent catalog products (`lz-governed-mcp` v1, `lz-user-context-agent` v1, `lz-event-driven-agent` v1) and
+  replaced bundled `lz-vpc-endpoints` with single-service `lz-vpc-endpoint` v1 (`Service` parameter in
+  `lz-account-services`).
+- **`stg`/`prd` cleanup & `dev`-scoped verification:** deleted workload stacks in `team-a-stg` and `team-a-prd` while
+  AWS sub-account Runtime quotas (`L-F4575653`) remain `0.0`. Provisioned `vpce-bedrock-runtime` and
+  `vpce-agentcore-gateway` in `team-a-dev` and `governed-mcp`, `user-context-agent`, `event-driven-agent` in
+  `team-a-tooling` (`Source -> Package -> Dev` succeeded against CodeArtifact). `verify:identity-center` (15/15),
+  `verify:phase8` (14/14), and `verify:agentcore:e2e` (19/19) all pass.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

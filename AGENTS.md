@@ -68,6 +68,9 @@ AgentCore enablement. Status is the checkboxes in section 9 of
   Pointing a create-only property (e.g. `AWS::SSO::Assignment` `PrincipalId`) at a different expression replaces the
   resource even when the value is unchanged, and replacing an assignment removes the access.
 - Catalog product versions are locked: any template change needs a new version in `product-stack-snapshots/`.
+- Shared `@lz/*` packages live in CodeArtifact (`lz/packages`, `lz-package-registry` stack); publish new construct
+  versions with `npm run publish:constructs`, then `npm run build:starters -- --lockfiles`.
 - Team stack names must not start with `lz-`; the SCPs protect that prefix.
-- `npm run verify:agentcore:e2e` needs the three starters (`starters/agentcore/*`) deployed in team-a-dev. It creates
-  and deletes synthetic Cognito users and short-lived `agentcore-e2e-*` stacks.
+- `npm run verify:agentcore:e2e` needs the three starters (`starters/agentcore/*`) deployed in `team-a-dev` (`stg`/`prd`
+  verification is skipped while AWS sub-account Runtime quotas remain `0.0`). It creates and deletes synthetic Cognito
+  users and short-lived `agentcore-e2e-*` stacks.

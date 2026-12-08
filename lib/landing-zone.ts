@@ -8,6 +8,7 @@ import { CostAlertsStack } from './cost-alerts-stack';
 import { IdentityCenterAccessStack, IdentityCenterStack } from './identity-center-stack';
 import { OrganizationServicesStack } from './organization-services-stack';
 import { OrganizationStack } from './organization-stack';
+import { PackageRegistryStack } from './package-registry-stack';
 import { SecurityBaselineStack } from './security-baseline-stack';
 import { ServiceCatalogStack } from './service-catalog-stack';
 import { ServiceControlPoliciesStack } from './service-control-policies-stack';
@@ -103,17 +104,27 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
   // SCPs can only be created once the policy type is enabled on the root.
   serviceControlPolicies.addStackDependency(organizationServices);
 
+  const packageRegistry = new PackageRegistryStack(app, 'lz-package-registry', {
+    env,
+    tags,
+    organizationId: organization.organization.attrId,
+    terminationProtection: true,
+    description: 'Landing zone: organization-wide CodeArtifact npm registry for shared @lz/* packages',
+  });
+  packageRegistry.addStackDependency(organization);
+
   const serviceCatalog = new ServiceCatalogStack(app, 'lz-service-catalog', {
     env,
     tags,
     config,
     ouIds: organization.ouIds,
     organizationId: organization.organization.attrId,
-    description: 'Landing zone: self-service portfolio (repository and pipeline products) shared with tooling OUs',
+    description: 'Landing zone: self-service portfolio (repository, pipeline, AgentCore starter and endpoint products)',
   });
-  // OU shares need Service Catalog organizations access; provisioning needs the tooling baseline (launch role).
+  // OU shares need Service Catalog organizations access; provisioning needs the tooling baseline and package registry.
   serviceCatalog.addStackDependency(organizationServices);
   serviceCatalog.addStackDependency(workloadBaseline);
+  serviceCatalog.addStackDependency(packageRegistry);
 
   // Opt-in: no AgentCore prerequisites anywhere unless environments are configured.
   let agentCoreBaseline: AgentCoreBaselineStack | undefined;
@@ -157,6 +168,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     securityBaseline,
     workloadBaseline,
     serviceControlPolicies,
+    packageRegistry,
     serviceCatalog,
     ...(agentCoreBaseline && { agentCoreBaseline }),
     ...(agentCoreCompliance && { agentCoreCompliance }),

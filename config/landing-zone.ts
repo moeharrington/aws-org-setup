@@ -115,9 +115,18 @@ export const ACCOUNT_NETWORK = {
   cidr: '10.0.0.0/16',
   subnets: [{ availabilityZoneId: 'use1-az1', cidr: '10.0.0.0/24' }],
 } as const;
-/** Launch role of the lz-vpc-endpoints product, in every team account; the only non-platform role that may manage endpoints. */
+/** Launch role of the lz-vpc-endpoint product, in every team account; the only non-platform role that may manage endpoints. */
 export const ENDPOINTS_LAUNCH_ROLE_NAME = 'lz-catalog-endpoints-launch';
 export const ACCOUNT_SERVICES_PORTFOLIO_NAME = 'lz-account-services';
+
+/** Organization-wide CodeArtifact registry in the management account for shared `@lz/*` CDK packages. */
+export const CODEARTIFACT_DOMAIN_NAME = 'lz';
+export const CODEARTIFACT_REPOSITORY_NAME = 'packages';
+export const CODEARTIFACT_NPM_SCOPE = '@lz';
+export const codeArtifactNpmHost = (owner: string, region: string) =>
+  `${CODEARTIFACT_DOMAIN_NAME}-${owner}.d.codeartifact.${region}.amazonaws.com/npm/${CODEARTIFACT_REPOSITORY_NAME}/`;
+export const codeArtifactNpmEndpoint = (config: LandingZoneConfig) =>
+  `https://${codeArtifactNpmHost(config.managementAccountId, config.homeRegion)}`;
 
 /** Service Catalog launch role: same name in the management account (portfolio owner) and every tooling account. */
 export const CATALOG_LAUNCH_ROLE_NAME = 'lz-catalog-launch';

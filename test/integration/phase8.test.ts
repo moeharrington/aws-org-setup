@@ -204,16 +204,18 @@ describe('phase 8: self-service catalog (deployed)', () => {
         ProductViewSummaries!.map((p) => p.Name).sort(),
         Object.values(CATALOG_PRODUCTS).map((p) => p.name).sort(),
       );
+      const pipelineParams = {
+        RepositoryName: '',
+        BranchName: 'main',
+        PreDeployChecksBuildspec: '',
+        PostDevChecksBuildspec: '',
+      };
       const expectedParameters: Record<string, Record<string, string>> = {
         [CATALOG_PRODUCTS.repository.name]: { RepositoryName: '', RepositoryDescription: '' },
-        [CATALOG_PRODUCTS.pipeline.name]: { RepositoryName: '', BranchName: 'main', PreDeployChecksBuildspec: '', PostDevChecksBuildspec: '' },
-        [CATALOG_PRODUCTS.agentCoreStarter.name]: {
-          Pattern: '',
-          RepositoryName: '',
-          BranchName: 'main',
-          PreDeployChecksBuildspec: '',
-          PostDevChecksBuildspec: '',
-        },
+        [CATALOG_PRODUCTS.pipeline.name]: pipelineParams,
+        [CATALOG_PRODUCTS.governedMcp.name]: pipelineParams,
+        [CATALOG_PRODUCTS.userContextAgent.name]: pipelineParams,
+        [CATALOG_PRODUCTS.eventDrivenAgent.name]: pipelineParams,
       };
       for (const product of ProductViewSummaries!.filter((p) => p.Name! in expectedParameters)) {
         const { LaunchPathSummaries } = await sc.send(new ListLaunchPathsCommand({ ProductId: product.ProductId }));

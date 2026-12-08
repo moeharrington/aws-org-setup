@@ -24,7 +24,7 @@ import {
 import { AgentCoreStarterProduct } from './catalog/agentcore-starter-product';
 import { PipelineProduct } from './catalog/pipeline-product';
 import { RepositoryProduct } from './catalog/repository-product';
-import { VpcEndpointsProduct } from './catalog/vpc-endpoints-product';
+import { VpcEndpointProduct } from './catalog/vpc-endpoint-product';
 
 /** Committed product templates: a released version can't change, a template change needs a new version name. */
 export const PRODUCT_SNAPSHOT_DIRECTORY = join(__dirname, '..', 'product-stack-snapshots');
@@ -41,32 +41,48 @@ export const CATALOG_PRODUCTS = {
   },
   pipeline: {
     name: 'lz-pipeline',
-    version: 'v3',
-    previousVersions: ['v1', 'v2'],
+    version: 'v4',
+    previousVersions: ['v1', 'v2', 'v3'],
     description:
       'CI/CD for a repository with a CDK app: Dev on push, Stg and Prd after approval, optional check stages. ' +
       'Terminating the product deletes the pipeline only.',
   },
-  agentCoreStarter: {
-    name: 'lz-agentcore-starter',
-    version: 'v5',
-    previousVersions: ['v1', 'v2', 'v3', 'v4'],
-    description:
-      'AgentCore starter (governed-mcp, user-context-agent, event-driven-agent): seeds a retained repository with ' +
-      '@lz/agentcore-constructs and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs lz-vpc-endpoints for Runtimes.',
-  },
-  vpcEndpoints: {
-    name: 'lz-vpc-endpoints',
+  governedMcp: {
+    name: 'lz-governed-mcp',
     version: 'v1',
     previousVersions: [],
     description:
-      'Interface endpoints in the account VPC (Bedrock Runtime, AgentCore Gateway, optionally CloudWatch Logs), about ' +
-      '$7/month each. Provision once per account; terminating removes them.',
+      'AgentCore P1 starter (Governed MCP service): seeds a retained repository consuming @lz/agentcore-constructs from ' +
+      'CodeArtifact and wires a validated Dev/Stg/Prd pipeline.',
+  },
+  userContextAgent: {
+    name: 'lz-user-context-agent',
+    version: 'v1',
+    previousVersions: [],
+    description:
+      'AgentCore P2 starter (Interactive user-context agent): seeds a retained repository consuming @lz/agentcore-constructs ' +
+      'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
+  },
+  eventDrivenAgent: {
+    name: 'lz-event-driven-agent',
+    version: 'v1',
+    previousVersions: [],
+    description:
+      'AgentCore P3 starter (Event-driven agent with DLQ & idempotency): seeds a retained repository consuming @lz/agentcore-constructs ' +
+      'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
+  },
+  vpcEndpoint: {
+    name: 'lz-vpc-endpoint',
+    version: 'v1',
+    previousVersions: [],
+    description:
+      'Single configurable interface VPC endpoint in the account VPC (Service parameter, ~$7.20/month per AZ). ' +
+      'Provision one per required service; terminating removes the endpoint.',
   },
 } as const;
 
 /** Products of the account-services portfolio, which every team account sees; the rest are for tooling accounts. */
-export const ACCOUNT_SERVICES: readonly (keyof typeof CATALOG_PRODUCTS)[] = ['vpcEndpoints'];
+export const ACCOUNT_SERVICES: readonly (keyof typeof CATALOG_PRODUCTS)[] = ['vpcEndpoint'];
 
 /** CloudFormation has no OU share resource; Service Catalog runs one share operation per portfolio at a time. */
 const SHARE_HANDLER = `
@@ -177,14 +193,16 @@ export class ServiceCatalogStack extends Stack {
     this.accountServicesPortfolio = new Portfolio(this, 'AccountServicesPortfolio', {
       displayName: ACCOUNT_SERVICES_PORTFOLIO_NAME,
       providerName: 'Platform team',
-      description: 'Landing zone account services: interface endpoints for the account VPC',
+      description: 'Landing zone account services: configurable interface endpoints for the account VPC',
     });
 
     this.productStacks = {
       repository: new RepositoryProduct(this, 'RepositoryProduct'),
       pipeline: new PipelineProduct(this, 'PipelineProduct'),
-      agentCoreStarter: new AgentCoreStarterProduct(this, 'AgentCoreStarterProduct', { assetBucket: this.seedBucket }),
-      vpcEndpoints: new VpcEndpointsProduct(this, 'VpcEndpointsProduct'),
+      governedMcp: new AgentCoreStarterProduct(this, 'GovernedMcpProduct', { assetBucket: this.seedBucket, pattern: 'governed-mcp' }),
+      userContextAgent: new AgentCoreStarterProduct(this, 'UserContextAgentProduct', { assetBucket: this.seedBucket, pattern: 'user-context-agent' }),
+      eventDrivenAgent: new AgentCoreStarterProduct(this, 'EventDrivenAgentProduct', { assetBucket: this.seedBucket, pattern: 'event-driven-agent' }),
+      vpcEndpoint: new VpcEndpointProduct(this, 'VpcEndpointProduct'),
     };
 
     const launchRoles = new Map<Portfolio, IRole>();

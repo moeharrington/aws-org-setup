@@ -5,6 +5,8 @@ import { CfnAssignment, CfnPermissionSet } from 'aws-cdk-lib/aws-sso';
 import { AwsCustomResource, AwsCustomResourcePolicy, PhysicalResourceId } from 'aws-cdk-lib/custom-resources';
 import type { Construct } from 'constructs';
 import {
+  CODEARTIFACT_DOMAIN_NAME,
+  CODEARTIFACT_REPOSITORY_NAME,
   MANAGEMENT_ACCOUNT_KEY,
   WORKLOAD_BOUNDARY_NAME,
   accountAssignments,
@@ -69,6 +71,33 @@ const readNotifications = {
   Resource: '*',
 };
 
+const readSharedPackages = [
+  {
+    Sid: 'ReadSharedPackages',
+    Effect: 'Allow',
+    Action: [
+      'codeartifact:Describe*',
+      'codeartifact:GetAuthorizationToken',
+      'codeartifact:GetPackageVersionReadme',
+      'codeartifact:GetRepositoryEndpoint',
+      'codeartifact:List*',
+      'codeartifact:ReadFromRepository',
+    ],
+    Resource: [
+      `arn:aws:codeartifact:*:*:domain/${CODEARTIFACT_DOMAIN_NAME}`,
+      `arn:aws:codeartifact:*:*:repository/${CODEARTIFACT_DOMAIN_NAME}/${CODEARTIFACT_REPOSITORY_NAME}`,
+      `arn:aws:codeartifact:*:*:package/${CODEARTIFACT_DOMAIN_NAME}/${CODEARTIFACT_REPOSITORY_NAME}/*`,
+    ],
+  },
+  {
+    Sid: 'CodeArtifactBearerToken',
+    Effect: 'Allow',
+    Action: 'sts:GetServiceBearerToken',
+    Resource: '*',
+    Condition: { StringEquals: { 'sts:AWSServiceName': 'codeartifact.amazonaws.com' } },
+  },
+];
+
 interface PermissionSetDefinition {
   readonly description: string;
   readonly sessionDuration: string;
@@ -83,7 +112,7 @@ export const PERMISSION_SETS: Record<PermissionSetName, PermissionSetDefinition>
     description: 'Read-only: resources, stacks, pipelines, logs and costs',
     sessionDuration: 'PT8H',
     managedPolicies: [VIEW_ONLY, BILLING_READ_ONLY],
-    inlineStatements: [readDeployments, readCosts, readNotifications],
+    inlineStatements: [readDeployments, readCosts, readNotifications, ...readSharedPackages],
   },
   Deployer: {
     description: 'Viewer plus operating pipelines and stacks; changes go through CDK roles',
@@ -93,6 +122,7 @@ export const PERMISSION_SETS: Record<PermissionSetName, PermissionSetDefinition>
       readDeployments,
       readCosts,
       readNotifications,
+      ...readSharedPackages,
       {
         Sid: 'OperatePipelines',
         Effect: 'Allow',

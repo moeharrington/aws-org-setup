@@ -89,6 +89,7 @@ test('Viewer and Deployer only read, operate pipelines, push code, use CDK roles
     'cloudformation:CancelUpdateStack',
     'codecommit:GitPull',
     'codecommit:GitPush',
+    'codeartifact:ReadFromRepository',
     'sts:AssumeRole',
     'sts:TagSession',
     // Products run with the launch role; the portfolio decides which products exist.

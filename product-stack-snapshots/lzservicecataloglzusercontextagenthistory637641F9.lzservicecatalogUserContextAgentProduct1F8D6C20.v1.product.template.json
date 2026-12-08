@@ -1,14 +1,5 @@
 {
   "Parameters": {
-    "Pattern": {
-      "Type": "String",
-      "AllowedValues": [
-        "governed-mcp",
-        "user-context-agent",
-        "event-driven-agent"
-      ],
-      "Description": "AgentCore reference pattern to seed on initial repository creation"
-    },
     "RepositoryName": {
       "Type": "String",
       "AllowedPattern": "^[a-z][a-z0-9-]{1,62}$",
@@ -34,22 +25,6 @@
       "Description": "Optional buildspec path in the repository for PostDevChecks (e.g. checks/post-dev-checks.yml); empty skips the stage"
     }
   },
-  "Mappings": {
-    "Starters": {
-      "governed-mcp": {
-        "Bucket": "lz-catalog-seeds-537184156408-us-east-1",
-        "Key": "bbba1374192dd877e1e9de1e05f4539ea41b1476aece399f0778a1c7fee66e11.zip"
-      },
-      "user-context-agent": {
-        "Bucket": "lz-catalog-seeds-537184156408-us-east-1",
-        "Key": "13afb94c666a2b9fabdc3675fd160ed4345cdeea1aea9e8cd382001298485af5.zip"
-      },
-      "event-driven-agent": {
-        "Bucket": "lz-catalog-seeds-537184156408-us-east-1",
-        "Key": "fca9667ca7b2d16f995d8325dd2d3821d1aab4194ad14ff5cef9924950d6ac6a.zip"
-      }
-    }
-  },
   "Resources": {
     "Repository": {
       "Type": "AWS::CodeCommit::Repository",
@@ -59,29 +34,11 @@
             "Ref": "BranchName"
           },
           "S3": {
-            "Bucket": {
-              "Fn::FindInMap": [
-                "Starters",
-                {
-                  "Ref": "Pattern"
-                },
-                "Bucket"
-              ]
-            },
-            "Key": {
-              "Fn::FindInMap": [
-                "Starters",
-                {
-                  "Ref": "Pattern"
-                },
-                "Key"
-              ]
-            }
+            "Bucket": "lz-catalog-seeds-537184156408-us-east-1",
+            "Key": "a49926aeea2ea5cfda5133e10231d6fc95f5faabd905bd588ff261f36ea74811.zip"
           }
         },
-        "RepositoryDescription": {
-          "Fn::Sub": "AgentCore ${Pattern} starter repository"
-        },
+        "RepositoryDescription": "AgentCore user-context-agent starter repository",
         "RepositoryName": {
           "Ref": "RepositoryName"
         }
@@ -169,6 +126,58 @@
                   ]
                 ]
               }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
             },
             {
               "Action": [
@@ -367,6 +376,58 @@
             },
             {
               "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
+            },
+            {
+              "Action": [
                 "logs:CreateLogStream",
                 "logs:PutLogEvents"
               ],
@@ -497,7 +558,7 @@
           ]
         },
         "Source": {
-          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - npm ci\n  build:\n    commands:\n      - npm run typecheck\n      - node -e \"const c=JSON.parse(require('fs').readFileSync('cdk.json','utf8')).context||{};if(c['@aws-cdk/core:bootstrapQualifier']!=='lz'||c['@aws-cdk/core:permissionsBoundary']?.name!=='lz-workload-boundary')throw new Error('cdk.json must keep qualifier lz and boundary lz-workload-boundary');\"\n      - \"if [ -f agent/requirements.txt ]; then python3 -m pip install --quiet --disable-pip-version-check --no-compile --platform manylinux2014_aarch64 --python-version 3.13 --implementation cp --only-binary=:all: --target agent/_bundle -r agent/requirements.txt && cp agent/*.py agent/_bundle/ && find agent/_bundle -exec touch -d 1980-01-01T00:00:00Z {} +; fi\"\n      - LZ_TARGET_ACCOUNT=000000000000 LZ_REGION=us-east-1 LZ_STAGE=validate npx cdk synth --quiet\n      - node -e \"const fs=require('fs');for(const f of fs.readdirSync('cdk.out').filter(n=>n.endsWith('.template.json'))){const r=Object.values(JSON.parse(fs.readFileSync('cdk.out/'+f,'utf8')).Resources||{});for(const x of r){if(x.Type==='AWS::EC2::VPC')throw new Error('Workloads must use accountVpc(), not create VPCs');if(x.Type==='AWS::BedrockAgentCore::Runtime'&&x.Properties?.NetworkConfiguration?.NetworkMode!=='VPC')throw new Error('Runtimes must use VPC mode');if(x.Type==='AWS::BedrockAgentCore::Gateway'&&!x.Properties?.PolicyEngineConfiguration)throw new Error('Gateways must attach a PolicyEngine');}}\"\n      - node -e \"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m={commitId:process.env.COMMIT_ID||'unknown',agentBundleSha256:fs.existsSync('agent/_bundle')?h.digest('hex'):null};fs.writeFileSync('release-manifest.json',JSON.stringify(m,null,2)+'\\n');console.log(JSON.stringify(m));\"\n      - rm -rf node_modules cdk.out\nartifacts:\n  files:\n    - \"**/*\"\n",
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - npm run typecheck\n      - node -e \"const c=JSON.parse(require('fs').readFileSync('cdk.json','utf8')).context||{};if(c['@aws-cdk/core:bootstrapQualifier']!=='lz'||c['@aws-cdk/core:permissionsBoundary']?.name!=='lz-workload-boundary')throw new Error('cdk.json must keep qualifier lz and boundary lz-workload-boundary');\"\n      - \"if [ -f agent/requirements.txt ]; then python3 -m pip install --quiet --disable-pip-version-check --no-compile --platform manylinux2014_aarch64 --python-version 3.13 --implementation cp --only-binary=:all: --target agent/_bundle -r agent/requirements.txt && cp agent/*.py agent/_bundle/ && find agent/_bundle -exec touch -d 1980-01-01T00:00:00Z {} +; fi\"\n      - LZ_TARGET_ACCOUNT=000000000000 LZ_REGION=us-east-1 LZ_STAGE=validate npx cdk synth --quiet\n      - node -e \"const fs=require('fs');for(const f of fs.readdirSync('cdk.out').filter(n=>n.endsWith('.template.json'))){const r=Object.values(JSON.parse(fs.readFileSync('cdk.out/'+f,'utf8')).Resources||{});for(const x of r){if(x.Type==='AWS::EC2::VPC')throw new Error('Workloads must use accountVpc(), not create VPCs');if(x.Type==='AWS::BedrockAgentCore::Runtime'&&x.Properties?.NetworkConfiguration?.NetworkMode!=='VPC')throw new Error('Runtimes must use VPC mode');if(x.Type==='AWS::BedrockAgentCore::Gateway'&&!x.Properties?.PolicyEngineConfiguration)throw new Error('Gateways must attach a PolicyEngine');}}\"\n      - node -e \"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m={commitId:process.env.COMMIT_ID||'unknown',agentBundleSha256:fs.existsSync('agent/_bundle')?h.digest('hex'):null};fs.writeFileSync('release-manifest.json',JSON.stringify(m,null,2)+'\\n');console.log(JSON.stringify(m));\"\n      - rm -rf node_modules cdk.out\nartifacts:\n  files:\n    - \"**/*\"\n",
           "Type": "CODEPIPELINE"
         },
         "TimeoutInMinutes": 30
@@ -564,6 +625,58 @@
                   ]
                 ]
               }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
             },
             {
               "Action": [
@@ -728,7 +841,7 @@
           ]
         },
         "Source": {
-          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - npm ci\n  build:\n    commands:\n      - \"node -e \\\"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));\\\"\"\n      - npx cdk deploy --all --require-approval never --progress events\n",
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - \"node -e \\\"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));\\\"\"\n      - npx cdk deploy --all --require-approval never --progress events\n",
           "Type": "CODEPIPELINE"
         },
         "TimeoutInMinutes": 30
@@ -795,6 +908,58 @@
                   ]
                 ]
               }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
             },
             {
               "Action": [
@@ -959,7 +1124,7 @@
           ]
         },
         "Source": {
-          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - npm ci\n  build:\n    commands:\n      - \"node -e \\\"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));\\\"\"\n      - npx cdk deploy --all --require-approval never --progress events\n",
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - \"node -e \\\"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));\\\"\"\n      - npx cdk deploy --all --require-approval never --progress events\n",
           "Type": "CODEPIPELINE"
         },
         "TimeoutInMinutes": 30
@@ -1026,6 +1191,58 @@
                   ]
                 ]
               }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
             },
             {
               "Action": [
@@ -1190,7 +1407,7 @@
           ]
         },
         "Source": {
-          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - npm ci\n  build:\n    commands:\n      - \"node -e \\\"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));\\\"\"\n      - npx cdk deploy --all --require-approval never --progress events\n",
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - \"node -e \\\"const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}const m=JSON.parse(fs.readFileSync('release-manifest.json','utf8'));const actual=fs.existsSync('agent/_bundle')?h.digest('hex'):null;if(m.commitId!==(process.env.COMMIT_ID||'unknown')||m.agentBundleSha256!==actual)throw new Error('Release manifest mismatch: '+JSON.stringify({expected:m,actual}));console.log('Verified release-manifest:',JSON.stringify(m));\\\"\"\n      - npx cdk deploy --all --require-approval never --progress events\n",
           "Type": "CODEPIPELINE"
         },
         "TimeoutInMinutes": 30
