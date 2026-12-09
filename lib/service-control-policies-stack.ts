@@ -1,7 +1,13 @@
 import { Stack, type StackProps } from 'aws-cdk-lib';
 import { CfnPolicy } from 'aws-cdk-lib/aws-organizations';
 import type { Construct } from 'constructs';
-import { AGENTCORE_GUARDRAILS_SCP_NAME, agentCoreOuPaths, approvedDiscoveryUrls, type AgentCoreConfig } from '../config/agentcore';
+import {
+  AGENTCORE_GUARDRAILS_SCP_NAME,
+  agentCoreOuPaths,
+  approvedBedrockModelArns,
+  approvedDiscoveryUrls,
+  type AgentCoreConfig,
+} from '../config/agentcore';
 import {
   CDK_QUALIFIER,
   CICD_ONLY_ENVIRONMENTS,
@@ -252,14 +258,24 @@ export const NETWORK_GUARDRAILS_POLICY = {
 };
 
 const GATEWAY_WRITES = ['bedrock-agentcore:CreateGateway', 'bedrock-agentcore:UpdateGateway'];
-const RUNTIME_WRITES = ['bedrock-agentcore:CreateAgentRuntime', 'bedrock-agentcore:UpdateAgentRuntime'];
+const VPC_COMPUTE_WRITES = [
+  'bedrock-agentcore:CreateAgentRuntime',
+  'bedrock-agentcore:UpdateAgentRuntime',
+  'bedrock-agentcore:CreateCodeInterpreter',
+  'bedrock-agentcore:CreateBrowser',
+];
 
 /**
- * Attached to the OUs of AgentCore-enabled environments (keys live-tested in Phase 0). Gateways have an IAM or approved
- * JWT authorizer and an attached policy engine in an allowed mode; Runtimes run in VPC mode; the Config recorder and
- * delivery channel the scans rely on can't be stopped or changed.
+ * Attached to the OUs of AgentCore-enabled environments (keys live-tested in Phase 0 and Wave 1). Gateways have an IAM
+ * or approved JWT authorizer and an attached policy engine in an allowed mode; Runtimes, Code Interpreters and Browsers
+ * run in VPC mode (and non-VPC AWS built-in tools are denied); Bedrock model invocations use the approved allowlist;
+ * and the Config recorder and delivery channel the scans rely on can't be stopped or changed.
  */
-export function agentCoreGuardrailsPolicy(policyEngineModes: string[], discoveryUrls: string[]) {
+export function agentCoreGuardrailsPolicy(
+  policyEngineModes: string[],
+  discoveryUrls: string[],
+  modelArns: string[] = approvedBedrockModelArns(),
+) {
   return {
     Version: '2012-10-17',
     Statement: [
@@ -295,13 +311,37 @@ export function agentCoreGuardrailsPolicy(policyEngineModes: string[], discovery
           ...exceptPlatform,
         },
       },
-      // Which subnets and egress a Runtime uses is an AWS Config check (AC-06).
+      // Which subnets and egress a Runtime / CodeInterpreter / Browser uses is an AWS Config check (AC-06).
       {
         Sid: 'RequireRuntimeVpc',
         Effect: 'Deny',
-        Action: RUNTIME_WRITES,
+        Action: VPC_COMPUTE_WRITES,
         Resource: '*',
         Condition: { Null: { 'bedrock-agentcore:subnets': 'true' }, ...exceptPlatform },
+      },
+      // AWS-owned SYSTEM tools (`aws.codeinterpreter.v1`, `aws.browser.v1`) run outside VPC mode.
+      {
+        Sid: 'DenyBuiltInNonVpcTools',
+        Effect: 'Deny',
+        Action: [
+          'bedrock-agentcore:StartCodeInterpreterSession',
+          'bedrock-agentcore:InvokeCodeInterpreter',
+          'bedrock-agentcore:StartBrowserSession',
+          'bedrock-agentcore:ConnectBrowserAutomationStream',
+          'bedrock-agentcore:UpdateBrowserStream',
+        ],
+        Resource: [
+          'arn:aws:bedrock-agentcore:*:aws:code-interpreter/*',
+          'arn:aws:bedrock-agentcore:*:aws:browser/*',
+        ],
+        Condition: exceptPlatform,
+      },
+      {
+        Sid: 'AllowOnlyApprovedModels',
+        Effect: 'Deny',
+        Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
+        NotResource: modelArns,
+        Condition: exceptPlatform,
       },
       {
         Sid: 'ProtectComplianceRecording',
@@ -358,6 +398,7 @@ export class ServiceControlPoliciesStack extends Stack {
     if (props.agentCore) {
       const paths = agentCoreOuPaths(props.agentCore, props.config);
       const discoveryUrls = approvedDiscoveryUrls(props.config);
+      const modelArns = approvedBedrockModelArns(props.agentCore.approvedModels);
       // Dev may also try policies in LOG_ONLY; AWS Config flags LOG_ONLY policies elsewhere (AC-02).
       const variants = [
         { id: 'AgentCoreGuardrails', name: AGENTCORE_GUARDRAILS_SCP_NAME, modes: ['ENFORCE'], paths: paths.filter((p) => !p.endsWith('/dev')) },
@@ -366,9 +407,9 @@ export class ServiceControlPoliciesStack extends Stack {
       for (const { id, name, modes, paths: targets } of variants.filter((v) => v.paths.length > 0)) {
         new CfnPolicy(this, id, {
           name,
-          description: `Landing zone: AgentCore gateways and Runtimes (${modes.join('/')} policy engines), Config recording protected`,
+          description: `Landing zone: AgentCore gateways, VPC compute and approved models (${modes.join('/')} policy engines), Config recording protected`,
           type: 'SERVICE_CONTROL_POLICY',
-          content: agentCoreGuardrailsPolicy(modes, discoveryUrls),
+          content: agentCoreGuardrailsPolicy(modes, discoveryUrls, modelArns),
           targetIds: targets.map(ouId),
         });
       }

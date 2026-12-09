@@ -292,9 +292,28 @@ Breadth first: every piece exists and works on the happy path plus the key denia
 
 **Exit:** owners accept support and migration responsibilities and the supported scope is accurately represented in the catalog.
 
-### Later work driven by concrete requirements
+### Later work — Wave 1: Guardrail closure, stateful Memory & Code Interpreter, and target adapters (`@lz/agentcore-constructs@0.2.2`)
 
-P4 approvals; delegated OBO/3LO bindings; OpenAPI/remote MCP adapters; cross-account tools; A2A/multi-agent delegation; optional Memory/Browser/Code Interpreter; container packaging; organization-wide Registry discovery; native caller-IAM propagation; inference routing. Each is a versioned extension with its own advisory review and evidence. RAR is a separate specialized authorization investigation.
+- [x] Probe `CodeInterpreterCustom` / `BrowserCustom` SCP condition keys (`bedrock-agentcore:subnets`), AWS Config resource recording, and Bedrock model-allowlist SCP behavior (`bedrock:InvokeModel*`) in `team-a-dev`; record findings in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-1-probe-codeinterpreterbrowser-vpc-config-recording--bedrock-model-allowlist-2026-12-08).
+- [x] Extend platform controls: enforce VPC mode on `CodeInterpreterCustom` / `BrowserCustom` (plus deny built-in non-VPC `aws.*` tools) and approved Bedrock model/inference-profile allowlist (`config/agentcore.ts`) in `lz-agentcore-guardrails`, record new types in `lz-recorder`, and extend `lz-ac06` (`lz-agentcore-ac06-vpc-egress`) + `lz-ac03` (API Gateway REST target auth & invokers) in `lz-agentcore-compliance` and mandatory pipeline `Package` validation (`v2`). (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-1-probe-codeinterpreterbrowser-vpc-config-recording--bedrock-model-allowlist-2026-12-08).)
+- [x] Extend `@lz/agentcore-constructs` (`0.2.2`): add `AgentMemory` (bounded expiry, scoped IAM, authenticated user/actor ownership contract), `AgentCodeInterpreter` (VPC mode on `accountVpc` + shared `RuntimeSecurityGroup`), and `AgentGateway` target adapters (`addApiGatewayTool`, `addOpenApiTool`, `addMcpServerTarget`); publish `0.2.2` to CodeArtifact (`lz/packages`). (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-1-probe-codeinterpreterbrowser-vpc-config-recording--bedrock-model-allowlist-2026-12-08).)
+- [x] Prove Wave 1 live in `team-a-dev` (`verify:agentcore:e2e`): SCP denies non-VPC `CodeInterpreter` and unapproved Bedrock models; `AgentMemory` enforces per-user actor isolation; `AgentCodeInterpreter` executes bounded Python in VPC mode; API Gateway REST and remote MCP server targets enforce gateway-mediated access and deny direct/unauthorized calls. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-1-probe-codeinterpreterbrowser-vpc-config-recording--bedrock-model-allowlist-2026-12-08).)
+
+### Later work — Wave 2: P4 human-approval workflow (`lz-approval-agent`)
+
+- [ ] Implement `starters/agentcore/approval-agent` (P4) on `@lz/agentcore-constructs`: agent proposes sensitive actions into a DynamoDB approval store (`PENDING`, payload hash, 24h TTL) with zero IAM permission to execute the side effect; authenticated human approver path (`approvers` Cognito group, separate from the agent) records `APPROVED`/`REJECTED` bound to approver `sub`; executor verifies `APPROVED`, non-expired TTL, matching payload hash, and atomic single-use `APPROVED -> EXECUTED` transition.
+- [ ] Register `lz-approval-agent` (`v1`) in `lz-service-catalog`, snapshot, build seed ZIP (`npm run build:starters`), provision in `team-a-tooling`, and deliver through `Source -> Package -> Dev`.
+- [ ] Add P4 acceptance and failure-path tests to `verify:agentcore:e2e`: approved human flow executes once; agent self-approval, unauthenticated/non-approver approval, tampered payload, expired request, and concurrent/replay execution all fail without executing the backend effect.
+
+### Later work — Wave 3: Multi-agent (A2A) delegation & cross-account MCP tools
+
+- [ ] Extend `AgentGateway.permitRoles` to support explicit cross-account `IamEntity` role ARNs (`arn:aws:sts::<account>:assumed-role/<role>`) and A2A supervisor-to-specialist Runtime invocation helpers (correlation-ID propagation, bounded hop/timeout budgets).
+- [ ] Prove cross-account MCP tool sharing (`team-a-dev` Runtime calling a governed MCP Gateway in `team-a-stg`, which requires zero Runtime quota) and A2A supervisor -> specialist Runtime delegation in `team-a-dev` within `verify:agentcore:e2e`, including unauthorized cross-account caller and direct-Runtime bypass denials.
+
+### Later work — Wave 4: Container packaging profile, 3LO/OBO & Agent Registry
+
+- [ ] Add opt-in container Runtime packaging profile (`RuntimeArtifact.fromEcrRepository`, ARM64 image build, immutable ECR image digest recorded and verified in `release-manifest.json`) to `pipeline-product.ts` and `AgentRuntime`, keeping existing ZIP starters and generic pipelines Docker-free; prove live in `team-a-dev` with `ecr.api`/`ecr.dkr` VPC endpoints.
+- [ ] Probe `OAuth2CredentialProvider` / `ConsentPortal` (delegated 3LO/OBO against an internal Cognito OAuth target), AWS Organizations Agent Registry (`S18`), and `Evaluator` / `OnlineEvaluationConfig`; promote supported constructs with live e2e coverage and record any platform/egress boundaries (RAR remains a separate research item).
 
 ## 10. Tests and evidence required
 

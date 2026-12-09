@@ -49,24 +49,24 @@ export const CATALOG_PRODUCTS = {
   },
   governedMcp: {
     name: 'lz-governed-mcp',
-    version: 'v1',
-    previousVersions: [],
+    version: 'v2',
+    previousVersions: ['v1'],
     description:
       'AgentCore P1 starter (Governed MCP service): seeds a retained repository consuming @lz/agentcore-constructs from ' +
       'CodeArtifact and wires a validated Dev/Stg/Prd pipeline.',
   },
   userContextAgent: {
     name: 'lz-user-context-agent',
-    version: 'v1',
-    previousVersions: [],
+    version: 'v2',
+    previousVersions: ['v1'],
     description:
       'AgentCore P2 starter (Interactive user-context agent): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   eventDrivenAgent: {
     name: 'lz-event-driven-agent',
-    version: 'v1',
-    previousVersions: [],
+    version: 'v2',
+    previousVersions: ['v1'],
     description:
       'AgentCore P3 starter (Event-driven agent with DLQ & idempotency): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',

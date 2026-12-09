@@ -1,10 +1,19 @@
 import {
+  APIGatewayClient,
+  GetRestApiCommand,
+  paginateGetResources,
+  type Resource as ApiResource,
+} from '@aws-sdk/client-api-gateway';
+import {
   BedrockAgentCoreControlClient,
   GetAgentRuntimeCommand,
+  GetBrowserCommand,
+  GetCodeInterpreterCommand,
   GetGatewayCommand,
   GetGatewayTargetCommand,
   GetResourcePolicyCommand,
   paginateListGateways,
+  type ApiGatewayToolFilter,
 } from '@aws-sdk/client-bedrock-agentcore-control';
 import { ConfigServiceClient, PutEvaluationsCommand } from '@aws-sdk/client-config-service';
 import { DescribeSubnetsCommand, EC2Client, paginateDescribeRouteTables, type RouteTable, type Subnet } from '@aws-sdk/client-ec2';
@@ -31,9 +40,13 @@ export interface Result {
 
 interface Clients {
   readonly agentCore: BedrockAgentCoreControlClient;
+  readonly apigateway: APIGatewayClient;
   readonly ec2: EC2Client;
   readonly iam: IAMClient;
   readonly lambda: LambdaClient;
+  readonly partition: string;
+  readonly region: string;
+  readonly accountId: string;
 }
 
 interface Statement {
@@ -58,7 +71,7 @@ const rolePath = (roleArn: string) => roleArn.slice(roleArn.indexOf(':role/') + 
 const roleName = (roleArn: string) => roleArn.slice(roleArn.lastIndexOf('/') + 1);
 const ifFound = <T>(promise: Promise<T>): Promise<T | undefined> =>
   promise.catch((e: Error) => {
-    if (e.name === 'ResourceNotFoundException') return undefined;
+    if (e.name === 'ResourceNotFoundException' || e.name === 'NotFoundException') return undefined;
     throw e;
   });
 
@@ -110,7 +123,7 @@ export function internetRoutes(subnets: Subnet[], routeTables: RouteTable[]): st
   });
 }
 
-/** AC-03: roles that can invoke a tool Lambda, other than its gateway's role, split into platform/administrator roles and others. */
+/** AC-03: roles that can invoke a tool, other than its gateway's role, split into platform/administrator roles and others. */
 export function otherInvokers(roleArns: string[], gatewayRoleArn: string | undefined, platformRolePatterns: string[]) {
   const platform = platformRolePatterns.map((p) => glob(p));
   const others = roleArns.filter((arn) => arn !== gatewayRoleArn);
@@ -118,10 +131,57 @@ export function otherInvokers(roleArns: string[], gatewayRoleArn: string | undef
   return { platform: others.filter(isPlatform), workload: others.filter((arn) => !isPlatform(arn)) };
 }
 
-async function runtimeEgress({ agentCore, ec2 }: Clients, runtimeId: string): Promise<Result> {
-  const { networkConfiguration: network } = await agentCore.send(new GetAgentRuntimeCommand({ agentRuntimeId: runtimeId }));
-  if (network?.networkMode !== 'VPC') return nonCompliant(`Network mode is ${network?.networkMode ?? 'not set'}, not VPC.`);
-  const subnetIds = network.networkModeConfig?.subnets ?? [];
+/** AC-03: API Gateway REST methods matched by a target's filters whose `authorizationType` is not `AWS_IAM`. */
+export function unprotectedApiMethods(resources: ApiResource[], filters: ApiGatewayToolFilter[]): string[] {
+  const matchesPath = (resourcePath: string, filterPath: string) =>
+    filterPath.endsWith('/*')
+      ? resourcePath === filterPath.slice(0, -2) || resourcePath.startsWith(filterPath.slice(0, -1))
+      : resourcePath === filterPath;
+  const bad: string[] = [];
+  for (const res of resources) {
+    const path = res.path ?? '/';
+    for (const [method, config] of Object.entries(res.resourceMethods ?? {})) {
+      if (method === 'OPTIONS') continue;
+      const exposed = filters.some(
+        (f) => f.filterPath && matchesPath(path, f.filterPath) && (f.methods ?? []).some((m) => m === method || String(m) === '*'),
+      );
+      if (exposed && config.authorizationType !== 'AWS_IAM') {
+        bad.push(`${method} ${path} (${config.authorizationType ?? 'NONE'})`);
+      }
+    }
+  }
+  return bad;
+}
+
+/** Normalizes API Gateway's `GetRestApi.policy` (which AWS may return with backslash-escaped quotes) into a JSON policy object. */
+export function parseRestApiPolicy(raw?: string): { Statement?: Statement | Statement[] } | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
+  } catch {
+    return JSON.parse(raw.replace(/\\"/g, '"'));
+  }
+}
+
+async function runtimeEgress({ agentCore, ec2 }: Clients, resourceId: string, resourceType = 'AWS::BedrockAgentCore::Runtime'): Promise<Result> {
+  const id = resourceId.split('/').pop()!;
+  let networkMode: string | undefined;
+  let subnetIds: string[] = [];
+  if (resourceType === 'AWS::BedrockAgentCore::CodeInterpreterCustom') {
+    const { networkConfiguration: n } = await agentCore.send(new GetCodeInterpreterCommand({ codeInterpreterId: id }));
+    networkMode = n?.networkMode;
+    subnetIds = n?.vpcConfig?.subnets ?? [];
+  } else if (resourceType === 'AWS::BedrockAgentCore::BrowserCustom') {
+    const { networkConfiguration: n } = await agentCore.send(new GetBrowserCommand({ browserId: id }));
+    networkMode = n?.networkMode;
+    subnetIds = n?.vpcConfig?.subnets ?? [];
+  } else {
+    const { networkConfiguration: n } = await agentCore.send(new GetAgentRuntimeCommand({ agentRuntimeId: id }));
+    networkMode = n?.networkMode;
+    subnetIds = n?.networkModeConfig?.subnets ?? [];
+  }
+  if (networkMode !== 'VPC') return nonCompliant(`Network mode is ${networkMode ?? 'not set'}, not VPC.`);
   // DescribeSubnets without ids lists every subnet.
   if (subnetIds.length === 0) return nonCompliant('VPC mode without subnets.');
   const { Subnets: subnets = [] } = await ec2.send(new DescribeSubnetsCommand({ SubnetIds: subnetIds }));
@@ -150,42 +210,92 @@ async function runtimeGatewayOnly({ agentCore }: Clients, runtimeId: string): Pr
   return gatewayOnlyPolicy(JSON.parse(response.policy), agentRuntimeArn!, gatewayRoleArns);
 }
 
-async function toolInvokers({ agentCore, iam, lambda }: Clients, targetResourceId: string): Promise<Result> {
-  const [gatewayIdentifier, targetId] = targetResourceId.split('|');
-  const target = await agentCore.send(new GetGatewayTargetCommand({ gatewayIdentifier, targetId }));
-  const functionArn = target.targetConfiguration?.mcp?.lambda?.lambdaArn;
-  if (!functionArn) return { compliance: 'NOT_APPLICABLE', annotation: 'Not a Lambda target.' };
-  const { roleArn: gatewayRoleArn } = await agentCore.send(new GetGatewayCommand({ gatewayIdentifier }));
-
-  const policy = await ifFound(lambda.send(new GetPolicyCommand({ FunctionName: functionArn })));
-  const statements = policy?.Policy ? list<Statement>(JSON.parse(policy.Policy).Statement) : [];
-
+async function listAccountRoleArns(iam: IAMClient): Promise<string[]> {
   const roleArns: string[] = [];
   for await (const page of paginateListRoles({ client: iam }, {})) {
     roleArns.push(...(page.Roles ?? []).filter((r) => !r.Path?.startsWith('/aws-service-role/')).map((r) => r.Arn!));
   }
-  const invokers: string[] = [];
-  // One at a time: Config evaluates several targets at once and IAM throttles simulations.
-  for (const PolicySourceArn of roleArns) {
-    const r = await iam.send(
-      new SimulatePrincipalPolicyCommand({ PolicySourceArn, ActionNames: ['lambda:InvokeFunction'], ResourceArns: [functionArn] }),
-    );
-    if (r.EvaluationResults?.[0]?.EvalDecision === 'allowed') invokers.push(PolicySourceArn);
-  }
-  const { platform, workload } = otherInvokers(invokers, gatewayRoleArn, JSON.parse(process.env.PLATFORM_ROLE_PATTERNS!));
+  return roleArns;
+}
 
-  const findings = [
-    ...(statements.length ? [`Resource policy statements: ${statements.map((s) => s.Sid ?? '(no Sid)').join(', ')}.`] : []),
-    ...(workload.length ? [`Other roles can invoke: ${workload.map(roleName).join(', ')}.`] : []),
-  ];
-  const platformNote = platform.length ? ` Platform/admin roles: ${platform.map(roleName).join(', ')}.` : '';
-  return findings.length
-    ? nonCompliant(`${findings.join(' ')}${platformNote}`)
-    : compliant(`Only the gateway role invokes ${roleName(functionArn)}.${platformNote}`);
+async function toolInvokers(clients: Clients, targetResourceId: string): Promise<Result> {
+  const { agentCore, apigateway, iam, lambda, partition, region, accountId } = clients;
+  const [gatewayIdentifier, targetId] = targetResourceId.split('|');
+  const target = await agentCore.send(new GetGatewayTargetCommand({ gatewayIdentifier, targetId }));
+  const { roleArn: gatewayRoleArn } = await agentCore.send(new GetGatewayCommand({ gatewayIdentifier }));
+  const patterns: string[] = JSON.parse(process.env.PLATFORM_ROLE_PATTERNS!);
+
+  const functionArn = target.targetConfiguration?.mcp?.lambda?.lambdaArn;
+  if (functionArn) {
+    const policy = await ifFound(lambda.send(new GetPolicyCommand({ FunctionName: functionArn })));
+    const statements = policy?.Policy ? list<Statement>(JSON.parse(policy.Policy).Statement) : [];
+    const roleArns = await listAccountRoleArns(iam);
+    const invokers: string[] = [];
+    // One at a time: Config evaluates several targets at once and IAM throttles simulations.
+    for (const PolicySourceArn of roleArns) {
+      const r = await iam.send(
+        new SimulatePrincipalPolicyCommand({ PolicySourceArn, ActionNames: ['lambda:InvokeFunction'], ResourceArns: [functionArn] }),
+      );
+      if (r.EvaluationResults?.[0]?.EvalDecision === 'allowed') invokers.push(PolicySourceArn);
+    }
+    const { platform, workload } = otherInvokers(invokers, gatewayRoleArn, patterns);
+    const findings = [
+      ...(statements.length ? [`Resource policy statements: ${statements.map((s) => s.Sid ?? '(no Sid)').join(', ')}.`] : []),
+      ...(workload.length ? [`Other roles can invoke: ${workload.map(roleName).join(', ')}.`] : []),
+    ];
+    const platformNote = platform.length ? ` Platform/admin roles: ${platform.map(roleName).join(', ')}.` : '';
+    return findings.length
+      ? nonCompliant(`${findings.join(' ')}${platformNote}`)
+      : compliant(`Only the gateway role invokes ${roleName(functionArn)}.${platformNote}`);
+  }
+
+  const apiGw = target.targetConfiguration?.mcp?.apiGateway;
+  if (apiGw?.restApiId && apiGw.stage) {
+    const restApi = await ifFound(apigateway.send(new GetRestApiCommand({ restApiId: apiGw.restApiId })));
+    if (!restApi) return { compliance: 'NOT_APPLICABLE', annotation: 'REST API no longer exists.' };
+    const resources: ApiResource[] = [];
+    for await (const page of paginateGetResources({ client: apigateway }, { restApiId: apiGw.restApiId, embed: ['methods'] })) {
+      resources.push(...(page.items ?? []));
+    }
+    const filters = apiGw.apiGatewayToolConfiguration?.toolFilters ?? [];
+    const unauth = unprotectedApiMethods(resources, filters);
+    const policyDoc = parseRestApiPolicy(restApi.policy);
+    const resourcePolicyJson = policyDoc ? JSON.stringify(policyDoc) : undefined;
+    const wildcardAllow = list(policyDoc?.Statement).some(
+      (s) => s.Effect === 'Allow' && (s.Principal === '*' || list((s.Principal as { AWS?: string | string[] } | undefined)?.AWS).includes('*')),
+    );
+
+    const executeArn = `arn:${partition}:execute-api:${region}:${accountId}:${apiGw.restApiId}/${apiGw.stage}/*/*`;
+    const roleArns = await listAccountRoleArns(iam);
+    const invokers: string[] = [];
+    for (const PolicySourceArn of roleArns) {
+      const r = await iam.send(
+        new SimulatePrincipalPolicyCommand({
+          PolicySourceArn,
+          ActionNames: ['execute-api:Invoke'],
+          ResourceArns: [executeArn],
+          ...(resourcePolicyJson ? { ResourcePolicy: resourcePolicyJson } : {}),
+        }),
+      );
+      if (r.EvaluationResults?.[0]?.EvalDecision === 'allowed') invokers.push(PolicySourceArn);
+    }
+    const { platform, workload } = otherInvokers(invokers, gatewayRoleArn, patterns);
+    const findings = [
+      ...(unauth.length ? [`Methods without AWS_IAM auth: ${unauth.join(', ')}.`] : []),
+      ...(wildcardAllow ? ['REST API resource policy allows Principal * without scoping to the gateway role.'] : []),
+      ...(workload.length ? [`Other roles can invoke: ${workload.map(roleName).join(', ')}.`] : []),
+    ];
+    const platformNote = platform.length ? ` Platform/admin roles: ${platform.map(roleName).join(', ')}.` : '';
+    return findings.length
+      ? nonCompliant(`${findings.join(' ')}${platformNote}`)
+      : compliant(`Only the gateway role invokes REST API ${apiGw.restApiId}/${apiGw.stage}.${platformNote}`);
+  }
+
+  return { compliance: 'NOT_APPLICABLE', annotation: 'Target is neither a Lambda nor an API Gateway REST API.' };
 }
 
 /** Keyed by the rule's "check" input parameter. */
-export const CHECKS: Record<string, (clients: Clients, resourceId: string) => Promise<Result>> = {
+export const CHECKS: Record<string, (clients: Clients, resourceId: string, resourceType?: string) => Promise<Result>> = {
   'runtime-egress': runtimeEgress,
   'runtime-gateway-only': runtimeGatewayOnly,
   'tool-invokers': toolInvokers,
@@ -234,16 +344,23 @@ export const handler = async (event: ConfigRuleEvent, context: { invokedFunction
   };
   const clients: Clients = {
     agentCore: new BedrockAgentCoreControlClient(options),
+    apigateway: new APIGatewayClient(options),
     ec2: new EC2Client(options),
     iam: new IAMClient(options),
     lambda: new LambdaClient(options),
+    partition,
+    region: item.awsRegion,
+    accountId: event.accountId,
   };
 
   const deleted = ['ResourceDeleted', 'ResourceDeletedNotRecorded'].includes(item.configurationItemStatus);
   const result: Result =
     event.eventLeftScope || deleted
       ? { compliance: 'NOT_APPLICABLE', annotation: 'Deleted or out of scope.' }
-      : ((await ifFound(evaluate(clients, item.resourceId))) ?? { compliance: 'NOT_APPLICABLE', annotation: 'No longer exists.' });
+      : ((await ifFound(evaluate(clients, item.resourceId, item.resourceType))) ?? {
+          compliance: 'NOT_APPLICABLE',
+          annotation: 'No longer exists.',
+        });
   console.log(JSON.stringify({ check, accountId: event.accountId, resourceId: item.resourceId, ...result }));
 
   await new ConfigServiceClient(options).send(

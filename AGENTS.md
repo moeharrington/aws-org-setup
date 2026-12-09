@@ -54,9 +54,15 @@ Don't propose tag-based locks or a platform release path; both were piloted and 
 
 ## Current work
 
-AgentCore enablement. Status is the checkboxes in section 9 of
+AgentCore enablement ("Later work" Waves 1–4). Status is the checkboxes in section 9 of
 [agentcore-enablement-plan-sandbox.md](agentcore-enablement-plan-sandbox.md); findings, decisions and lessons are in
 [docs/agentcore/phase0-evidence.md](docs/agentcore/phase0-evidence.md). Tick a box only when its evidence is recorded.
+
+**Session handover:** Everything needed to resume across sessions/agents is in this file, section 9 of
+[agentcore-enablement-plan-sandbox.md](agentcore-enablement-plan-sandbox.md), [docs/agentcore/phase0-evidence.md](docs/agentcore/phase0-evidence.md),
+and `git status` / `git diff`. Accounts (`us-east-1`, org `o-ktbmo5t852`): management `537184156408` (`lz-admin`),
+`team-a-dev` `704428125865` (`team-a-dev`), `team-a-tooling` `056054507392`, `team-a-stg` `784443058804`,
+`team-a-prd` `665506872158`. Always set `AWS_PAGER=""`.
 
 ## Gotchas
 
@@ -64,13 +70,17 @@ AgentCore enablement. Status is the checkboxes in section 9 of
   Deployer acts only through CloudFormation; for manual cleanup in a member account, assume
   `OrganizationAccountAccessRole` from `lz-admin`.
 - Before a management deploy, create and read the change set:
-  `npx cdk deploy <stack> --exclusively --method=prepare-change-set --require-approval never --profile lz-admin`.
+  `npx cdk deploy <stack> --exclusively --method=prepare-change-set --require-approval never --profile lz-admin`,
+  inspect with `aws cloudformation describe-change-set`, ask the user for approval, then execute with
+  `aws cloudformation execute-change-set`.
   Pointing a create-only property (e.g. `AWS::SSO::Assignment` `PrincipalId`) at a different expression replaces the
   resource even when the value is unchanged, and replacing an assignment removes the access.
+- Never let workload stacks create security groups attached to AgentCore Runtimes/tools (AWS retains historical
+  Runtime versions referencing old ENIs/SGs); always import `/lz/network/runtime-security-group-id` (`accountRuntimeSecurityGroup`).
 - Catalog product versions are locked: any template change needs a new version in `product-stack-snapshots/`.
 - Shared `@lz/*` packages live in CodeArtifact (`lz/packages`, `lz-package-registry` stack); publish new construct
   versions with `npm run publish:constructs`, then `npm run build:starters -- --lockfiles`.
 - Team stack names must not start with `lz-`; the SCPs protect that prefix.
-- `npm run verify:agentcore:e2e` needs the three starters (`starters/agentcore/*`) deployed in `team-a-dev` (`stg`/`prd`
-  verification is skipped while AWS sub-account Runtime quotas remain `0.0`). It creates and deletes synthetic Cognito
-  users and short-lived `agentcore-e2e-*` stacks.
+- `npm run verify:agentcore:e2e` needs the starters (`starters/agentcore/*`) deployed in `team-a-dev` (`stg`/`prd`
+  Runtime verification is skipped while AWS sub-account Runtime quotas `L-F4575653` remain `0.0`, though quota-free
+  Gateway/MCP fixtures in `stg` work). It creates and deletes synthetic Cognito users and short-lived `agentcore-e2e-*` stacks.

@@ -40,6 +40,8 @@ export const CONFIG_EVALUATOR_STATEMENTS = [
     Effect: 'Allow',
     Action: [
       'bedrock-agentcore:GetAgentRuntime',
+      'bedrock-agentcore:GetBrowser',
+      'bedrock-agentcore:GetCodeInterpreter',
       'bedrock-agentcore:GetGateway',
       'bedrock-agentcore:GetGatewayTarget',
       'bedrock-agentcore:GetResourcePolicy',
@@ -49,6 +51,7 @@ export const CONFIG_EVALUATOR_STATEMENTS = [
   // AC-03 Runtime: which roles are gateway roles. ListGateways has no resource type.
   { Sid: 'ListGateways', Effect: 'Allow', Action: 'bedrock-agentcore:ListGateways', Resource: '*' },
   { Sid: 'ReadToolFunctionPolicies', Effect: 'Allow', Action: 'lambda:GetPolicy', Resource: accountArn('lambda', 'function:*') },
+  { Sid: 'ReadToolRestApis', Effect: 'Allow', Action: 'apigateway:GET', Resource: accountArn('apigateway', '/restapis/*') },
   { Sid: 'ReadRuntimeRoutes', Effect: 'Allow', Action: ['ec2:DescribeRouteTables', 'ec2:DescribeSubnets'], Resource: '*' },
   { Sid: 'ListRoles', Effect: 'Allow', Action: 'iam:ListRoles', Resource: '*' },
   {
@@ -157,6 +160,13 @@ export function agentCoreBaselineTemplate(config: LandingZoneConfig): Record<str
                     'CreateAgentRuntime',
                     'UpdateAgentRuntime',
                     'DeleteAgentRuntime',
+                    'CreateCodeInterpreter',
+                    'DeleteCodeInterpreter',
+                    'CreateBrowser',
+                    'DeleteBrowser',
+                    'CreateMemory',
+                    'UpdateMemory',
+                    'DeleteMemory',
                     'PutResourcePolicy',
                     'DeleteResourcePolicy',
                     'CreatePolicy',

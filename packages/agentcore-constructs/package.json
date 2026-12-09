@@ -1,8 +1,8 @@
 {
   "name": "@lz/agentcore-constructs",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "private": true,
-  "description": "Landing zone AgentCore constructs: compliant defaults for Runtime, Gateway and tool wiring.",
+  "description": "Landing zone AgentCore constructs: compliant defaults for Runtime, Gateway, Memory, Code Interpreter and tool wiring.",
   "main": "src/index.ts",
   "types": "src/index.ts",
   "peerDependencies": {

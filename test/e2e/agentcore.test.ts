@@ -3,12 +3,32 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { BedrockAgentCoreClient, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
+import { App, CfnOutput, Duration, Stack } from 'aws-cdk-lib';
+import * as apigw from 'aws-cdk-lib/aws-apigateway';
+import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as cdkLambda from 'aws-cdk-lib/aws-lambda';
+import {
+  BedrockAgentCoreClient,
+  CreateEventCommand,
+  InvokeAgentRuntimeCommand,
+  InvokeCodeInterpreterCommand,
+  ListEventsCommand,
+  StartCodeInterpreterSessionCommand,
+  StopCodeInterpreterSessionCommand,
+} from '@aws-sdk/client-bedrock-agentcore';
+import {
+  BedrockAgentCoreControlClient,
+  CreateCodeInterpreterCommand,
+  DeleteMemoryCommand,
+} from '@aws-sdk/client-bedrock-agentcore-control';
 import {
   CloudFormationClient,
   CreateStackCommand,
   DeleteStackCommand,
   DescribeStackEventsCommand,
+  DescribeStacksCommand,
+  waitUntilStackCreateComplete,
   waitUntilStackDeleteComplete,
 } from '@aws-sdk/client-cloudformation';
 import { CloudWatchLogsClient, DescribeLogStreamsCommand, FilterLogEventsCommand, GetLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
@@ -39,6 +59,7 @@ import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { landingZoneConfig } from '../../config/landing-zone';
 import { ORGANIZATION_ACCESS_ROLE_NAME } from '../../lib/accounts-stack';
 import { CATALOG_PRODUCTS } from '../../lib/service-catalog-stack';
+import { AgentCodeInterpreter, AgentGateway, AgentMemory, memoryActorId } from '../../packages/agentcore-constructs/src';
 import { assumeRole, errorName, ssoRoleCredentials, type Credentials } from '../integration/helpers';
 import { bearerPost, invocationsUrl, mcp, region, signedPost, starterContext } from './agentcore-client';
 
@@ -497,5 +518,238 @@ describe('Catalog pipeline, promotion integrity, and lifecycle (dev & tooling)',
     } finally {
       await toolingCcAdmin.send(new DeleteRepositoryCommand({ repositoryName: tempRepo })).catch(() => {});
     }
+  });
+});
+
+describe(`Wave 1: Memory, VPC Code Interpreter, model allowlist, and API-GW / remote MCP adapters (${ACCOUNT})`, () => {
+  const suffix = randomUUID().slice(0, 6);
+  const stackName = `agentcore-e2e-w1-${suffix}`;
+  let account: string;
+  let cfn: CloudFormationClient;
+  let execRoleArn: string;
+  let w1: Record<string, string>;
+  let client: Credentials;
+
+  before(async () => {
+    ({ Account: account } = await new STSClient({ region, credentials: admin }).send(new GetCallerIdentityCommand({} as never)) as { Account: string });
+    cfn = new CloudFormationClient({ region, credentials: admin });
+    execRoleArn = `arn:aws:iam::${account}:role/cdk-lz-cfn-exec-role-${account}-${region}`;
+
+    const app = new App({ context: { '@aws-cdk/core:bootstrapQualifier': 'lz' } });
+    const stack = new Stack(app, stackName, { env: { account, region } });
+    iam.PermissionsBoundary.of(stack).apply(iam.ManagedPolicy.fromManagedPolicyName(stack, 'Boundary', 'lz-workload-boundary'));
+
+    const mem = new AgentMemory(stack, 'Mem', { memoryName: `w1_mem_${suffix}`, expirationDuration: Duration.days(7) });
+    const ci = new AgentCodeInterpreter(stack, 'Ci', { codeInterpreterName: `w1_ci_${suffix}` });
+
+    const quoteFn = new cdkLambda.Function(stack, 'QuoteFn', {
+      runtime: cdkLambda.Runtime.NODEJS_22_X,
+      handler: 'index.handler',
+      code: cdkLambda.Code.fromInline(
+        'exports.handler = async (event) => ({ statusCode: 200, headers: { "content-type": "application/json" }, body: JSON.stringify({ symbol: event.queryStringParameters?.symbol || "AWS", price: 42 }) });',
+      ),
+    });
+    const restApi = new apigw.RestApi(stack, 'QuotesApi', {
+      restApiName: `w1-quotes-${suffix}`,
+      defaultMethodOptions: { authorizationType: apigw.AuthorizationType.IAM },
+    });
+    restApi.root.addResource('quotes').addMethod('GET', new apigw.LambdaIntegration(quoteFn), {
+      requestParameters: { 'method.request.querystring.symbol': false },
+      methodResponses: [{ statusCode: '200', responseModels: { 'application/json': apigw.Model.EMPTY_MODEL } }],
+    });
+
+    const clientRole = new iam.Role(stack, 'ClientRole', {
+      assumedBy: new iam.AccountPrincipal(account),
+      inlinePolicies: {
+        ScpProbe: new iam.PolicyDocument({
+          statements: [
+            new iam.PolicyStatement({
+              actions: [
+                'bedrock-agentcore:CreateCodeInterpreter',
+                'bedrock-agentcore:StartCodeInterpreterSession',
+                'bedrock:InvokeModel',
+                'bedrock:InvokeModelWithResponseStream',
+              ],
+              resources: ['*'],
+            }),
+          ],
+        }),
+      },
+    });
+    const unpermittedRole = new iam.Role(stack, 'UnpermittedRole', {
+      assumedBy: new iam.AccountPrincipal(account),
+    });
+    mem.grantSessionAccess(clientRole);
+    ci.grantUse(clientRole);
+
+    const upstreamGw = new AgentGateway(stack, 'UpstreamGw', { gatewayName: `w1-up-${suffix}`, protocol: 'mcp' });
+    upstreamGw.addApiGatewayTool('quotes', {
+      restApi,
+      toolFilters: [{ filterPath: '/quotes', methods: [agentcore.ApiGatewayHttpMethod.GET] }],
+      toolOverrides: [{ path: '/quotes', method: agentcore.ApiGatewayHttpMethod.GET, name: 'get_quote', description: 'Get quote price' }],
+    });
+
+    const remoteGw = new AgentGateway(stack, 'RemoteGw', { gatewayName: `w1-rem-${suffix}`, protocol: 'mcp' });
+    upstreamGw.grantInvoke(clientRole);
+    upstreamGw.grantInvoke(unpermittedRole);
+    remoteGw.grantInvoke(clientRole);
+    remoteGw.grantInvoke(unpermittedRole);
+    const allowUpstream = upstreamGw.permitRoles('allow-callers', 'quotes', ['get_quote'], [clientRole, remoteGw.role]);
+
+    const remoteTarget = remoteGw.addMcpServerTarget('upstream', {
+      endpoint: upstreamGw.url,
+      gatewayArn: upstreamGw.gateway.gatewayArn,
+    });
+    remoteTarget.node.addDependency(allowUpstream);
+    remoteGw.permitRoles('allow-client', 'upstream', ['quotes___get_quote'], [clientRole]);
+
+    new CfnOutput(stack, 'MemoryId', { value: mem.id });
+    new CfnOutput(stack, 'CodeInterpreterId', { value: ci.id });
+    new CfnOutput(stack, 'UpstreamUrl', { value: upstreamGw.url });
+    new CfnOutput(stack, 'RemoteUrl', { value: remoteGw.url });
+    new CfnOutput(stack, 'RestApiUrl', { value: restApi.url });
+    new CfnOutput(stack, 'ClientRoleArn', { value: clientRole.roleArn });
+    new CfnOutput(stack, 'UnpermittedRoleArn', { value: unpermittedRole.roleArn });
+
+    const template = app.synth().getStackByName(stackName).template;
+    for (const k of Object.keys(template.Parameters ?? {})) {
+      if (k.startsWith('BootstrapVersion')) delete template.Parameters[k];
+    }
+    delete template.Rules;
+
+    await cfn.send(
+      new CreateStackCommand({
+        StackName: stackName,
+        TemplateBody: JSON.stringify(template),
+        Capabilities: ['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM'],
+        RoleARN: execRoleArn,
+      }),
+    );
+    try {
+      await waitUntilStackCreateComplete({ client: cfn, maxWaitTime: 420 }, { StackName: stackName });
+    } catch (err) {
+      const { StackEvents = [] } = await cfn.send(new DescribeStackEventsCommand({ StackName: stackName }));
+      const reasons = StackEvents.filter((e) => e.ResourceStatus?.includes('FAILED')).map((e) => `${e.LogicalResourceId}: ${e.ResourceStatusReason}`);
+      throw new Error(`Wave 1 fixture failed (${reasons.join('; ')}): ${String(err)}`);
+    }
+    const { Stacks } = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
+    w1 = Object.fromEntries((Stacks![0].Outputs ?? []).map((o) => [o.OutputKey!, o.OutputValue!]));
+    client = await assumeRole({ RoleArn: w1.ClientRoleArn, RoleSessionName: 'agentcore-e2e-w1-client' }, admin);
+  });
+
+  after(async () => {
+    if (!cfn) return;
+    await cfn.send(new DeleteStackCommand({ StackName: stackName, RoleARN: execRoleArn })).catch(() => {});
+    await waitUntilStackDeleteComplete({ client: cfn, maxWaitTime: 300 }, { StackName: stackName }).catch(() => {});
+  });
+
+  test('SCP denies non-VPC CodeInterpreter, built-in non-VPC tools, and unapproved Bedrock models while allowing approved Nova Lite', async () => {
+    const cp = new BedrockAgentCoreControlClient({ region, credentials: client });
+    const dp = new BedrockAgentCoreClient({ region, credentials: client });
+
+    assert.equal(
+      await errorName(() => cp.send(new CreateCodeInterpreterCommand({ name: `pub_${suffix}`, networkConfiguration: { networkMode: 'PUBLIC' } }))),
+      'AccessDeniedException',
+    );
+    assert.equal(
+      await errorName(() => dp.send(new StartCodeInterpreterSessionCommand({ codeInterpreterIdentifier: 'aws.codeinterpreter.v1' }))),
+      'AccessDeniedException',
+    );
+
+    const body = { messages: [{ role: 'user', content: [{ text: 'Reply OK' }] }], inferenceConfig: { maxTokens: 5 } };
+    const deniedModel = await signedPost(
+      `https://bedrock-runtime.${region}.amazonaws.com/model/${encodeURIComponent('us.amazon.nova-micro-v1:0')}/converse`,
+      body,
+      client,
+      {},
+      'bedrock',
+    );
+    assert.equal(deniedModel.status, 403);
+    assert.match(deniedModel.text, /service control policy/i);
+
+    const allowedModel = await signedPost(
+      `https://bedrock-runtime.${region}.amazonaws.com/model/${encodeURIComponent('us.amazon.nova-lite-v1:0')}/converse`,
+      body,
+      client,
+      {},
+      'bedrock',
+    );
+    assert.equal(allowedModel.status, 200);
+  });
+
+  test('AgentCodeInterpreter executes bounded Python in VPC mode', async () => {
+    const dp = new BedrockAgentCoreClient({ region, credentials: client });
+    const { sessionId } = await dp.send(new StartCodeInterpreterSessionCommand({ codeInterpreterIdentifier: w1.CodeInterpreterId }));
+    try {
+      const inv = await dp.send(
+        new InvokeCodeInterpreterCommand({
+          codeInterpreterIdentifier: w1.CodeInterpreterId,
+          sessionId: sessionId!,
+          name: 'executeCode',
+          arguments: { language: 'python', code: 'print(21 * 2)' },
+        }),
+      );
+      let stdout = '';
+      for await (const ev of inv.stream!) {
+        if (ev.result?.content) stdout += ev.result.content.map((c) => c.text ?? '').join('');
+      }
+      assert.equal(stdout.trim(), '42');
+    } finally {
+      await dp.send(new StopCodeInterpreterSessionCommand({ codeInterpreterIdentifier: w1.CodeInterpreterId, sessionId: sessionId! }));
+    }
+  });
+
+  test('AgentMemory enforces authenticated actorId isolation and withholds control-plane admin', async () => {
+    const dp = new BedrockAgentCoreClient({ region, credentials: client });
+    const cp = new BedrockAgentCoreControlClient({ region, credentials: client });
+    const actorA = memoryActorId('sub-alice-123');
+    const actorB = memoryActorId('sub-bob-456');
+    const sessionId = `sess-${suffix}`;
+
+    await dp.send(
+      new CreateEventCommand({
+        memoryId: w1.MemoryId,
+        actorId: actorA,
+        sessionId,
+        eventTimestamp: new Date(),
+        payload: [{ conversational: { role: 'USER', content: { text: 'alice-private-memory' } } }],
+      }),
+    );
+    await dp.send(
+      new CreateEventCommand({
+        memoryId: w1.MemoryId,
+        actorId: actorB,
+        sessionId,
+        eventTimestamp: new Date(),
+        payload: [{ conversational: { role: 'USER', content: { text: 'bob-private-memory' } } }],
+      }),
+    );
+
+    const { events = [] } = await dp.send(new ListEventsCommand({ memoryId: w1.MemoryId, actorId: actorA, sessionId, includePayloads: true }));
+    const serialized = JSON.stringify(events);
+    assert.match(serialized, /alice-private-memory/);
+    assert.doesNotMatch(serialized, /bob-private-memory/);
+    assert.equal(await errorName(() => cp.send(new DeleteMemoryCommand({ memoryId: w1.MemoryId }))), 'AccessDeniedException');
+  });
+
+  test('API Gateway REST and remote MCP server targets serve permitted callers and deny direct or unpermitted access', async () => {
+    const upSession = await mcp(w1.UpstreamUrl, client);
+    const upTools = (await upSession.listTools()).body.result.tools.map((t: { name: string }) => t.name);
+    assert.deepEqual(upTools, ['quotes___get_quote']);
+    assert.deepEqual(toolResult(await upSession.callTool('quotes___get_quote', { symbol: 'LZ' })), { symbol: 'LZ', price: 42 });
+
+    const remSession = await mcp(w1.RemoteUrl, client);
+    const remTools = (await remSession.listTools()).body.result.tools.map((t: { name: string }) => t.name);
+    assert.deepEqual(remTools, ['upstream___quotes___get_quote']);
+    assert.deepEqual(toolResult(await remSession.callTool('upstream___quotes___get_quote', { symbol: 'REMOTE' })), { symbol: 'REMOTE', price: 42 });
+
+    const unpermitted = await assumeRole({ RoleArn: w1.UnpermittedRoleArn, RoleSessionName: 'agentcore-e2e-w1-unpermitted' }, admin);
+    const deniedUp = await (await mcp(w1.UpstreamUrl, unpermitted)).callTool('quotes___get_quote', { symbol: 'LZ' });
+    assert.equal(toolResult(deniedUp), undefined);
+    const deniedRem = await (await mcp(w1.RemoteUrl, unpermitted)).callTool('upstream___quotes___get_quote', { symbol: 'REMOTE' });
+    assert.equal(toolResult(deniedRem), undefined);
+
+    const directBypass = await fetch(`${w1.RestApiUrl}quotes?symbol=BYPASS`);
+    assert.equal(directBypass.status, 403);
   });
 });

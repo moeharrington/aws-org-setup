@@ -33,9 +33,15 @@ export async function starterContext(accountName: string, stackNames: string[]) 
 
 export const invocationsUrl = (gatewayUrl: string, target: string) => `${gatewayUrl.replace(/\/$/, '')}/${target}/invocations`;
 
-export async function signedPost(url: string, body: unknown, credentials: Credentials, extraHeaders: Record<string, string> = {}) {
+export async function signedPost(
+  url: string,
+  body: unknown,
+  credentials: Credentials,
+  extraHeaders: Record<string, string> = {},
+  service = 'bedrock-agentcore',
+) {
   const { hostname, pathname, protocol } = new URL(url);
-  const signer = new SignatureV4({ service: 'bedrock-agentcore', region, credentials, sha256: Hash.bind(null, 'sha256') });
+  const signer = new SignatureV4({ service, region, credentials, sha256: Hash.bind(null, 'sha256') });
   const signed = await signer.sign({
     method: 'POST',
     protocol,

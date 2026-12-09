@@ -49,19 +49,21 @@ export const AGENTCORE_LAMBDA_RULES = [
   {
     name: `${AGENTCORE_RULE_PREFIX}ac03-runtime-gateway-only`,
     description: 'AC-03: the Runtime resource policy denies every invoke action to all callers except gateway roles.',
-    resourceType: RUNTIME,
+    resourceTypes: [RUNTIME],
     check: 'runtime-gateway-only',
   },
   {
     name: `${AGENTCORE_RULE_PREFIX}ac03-tool-invokers`,
+    // Keep rule metadata stable: CloudFormation's OrganizationConfigRule in-place update omits unchanged ExcludedAccounts.
     description: 'AC-03: a Lambda tool has no resource-policy statements and only its gateway role (or platform roles) can invoke it.',
-    resourceType: 'AWS::BedrockAgentCore::GatewayTarget',
+    resourceTypes: ['AWS::BedrockAgentCore::GatewayTarget'],
     check: 'tool-invokers',
   },
   {
-    name: `${AGENTCORE_RULE_PREFIX}ac06-runtime-egress`,
-    description: 'AC-06: the Runtime is in VPC mode and none of its subnets routes to an internet, egress-only or NAT gateway.',
-    resourceType: RUNTIME,
+    // New rule name on scope change so CloudFormation creates + deletes instead of hitting the in-place ExcludedAccounts reset bug.
+    name: `${AGENTCORE_RULE_PREFIX}ac06-vpc-egress`,
+    description: 'AC-06: Runtimes, Code Interpreters and Browsers run in VPC mode and none of their subnets routes to an internet, egress-only or NAT gateway.',
+    resourceTypes: [RUNTIME, 'AWS::BedrockAgentCore::CodeInterpreterCustom', 'AWS::BedrockAgentCore::BrowserCustom'],
     check: 'runtime-egress',
   },
 ];
@@ -158,7 +160,7 @@ export class AgentCoreComplianceStack extends Stack {
           description: rule.description,
           lambdaFunctionArn: this.evaluator.functionArn,
           inputParameters: JSON.stringify({ check: rule.check }),
-          resourceTypesScope: [rule.resourceType],
+          resourceTypesScope: rule.resourceTypes,
           organizationConfigRuleTriggerTypes: TRIGGERS,
         },
       });

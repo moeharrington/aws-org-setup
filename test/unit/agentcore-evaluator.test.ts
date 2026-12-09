@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
+import type { Resource } from '@aws-sdk/client-api-gateway';
 import type { RouteTable, Subnet } from '@aws-sdk/client-ec2';
-import { RUNTIME_INVOKE_ACTIONS, gatewayOnlyPolicy, internetRoutes, otherInvokers } from '../../lib/agentcore-evaluator/handler';
+import {
+  RUNTIME_INVOKE_ACTIONS,
+  gatewayOnlyPolicy,
+  internetRoutes,
+  otherInvokers,
+  parseRestApiPolicy,
+  unprotectedApiMethods,
+} from '../../lib/agentcore-evaluator/handler';
 import { PROTECTED_ROLE_PATTERNS } from '../../lib/workload-baseline-stack';
 
 const role = (name: string) => `arn:aws:iam::111111111111:role/${name}`;
@@ -99,5 +107,23 @@ describe('AC-03 tool invokers', () => {
       platform: invokers.slice(1, 4),
       workload: [role('probe-client'), role('team/lz-catalog-like')],
     });
+  });
+
+  test('flags exposed API Gateway methods without AWS_IAM auth and parses escaped REST API policies', () => {
+    const resources: Resource[] = [
+      { path: '/items', resourceMethods: { GET: { authorizationType: 'AWS_IAM' }, POST: { authorizationType: 'NONE' }, OPTIONS: { authorizationType: 'NONE' } } },
+      { path: '/items/{id}', resourceMethods: { GET: { authorizationType: 'COGNITO_USER_POOLS' } } },
+      { path: '/admin', resourceMethods: { DELETE: { authorizationType: 'NONE' } } },
+    ];
+    assert.deepEqual(unprotectedApiMethods(resources, [{ filterPath: '/items', methods: ['GET'] }]), []);
+    assert.deepEqual(
+      unprotectedApiMethods(resources, [
+        { filterPath: '/items', methods: ['GET', 'POST'] },
+        { filterPath: '/items/*', methods: ['GET'] },
+      ]),
+      ['POST /items (NONE)', 'GET /items/{id} (COGNITO_USER_POOLS)'],
+    );
+    const escaped = '{\\"Version\\":\\"2012-10-17\\",\\"Statement\\":[{\\"Effect\\":\\"Allow\\"}]}';
+    assert.deepEqual(parseRestApiPolicy(escaped), { Version: '2012-10-17', Statement: [{ Effect: 'Allow' }] });
   });
 });

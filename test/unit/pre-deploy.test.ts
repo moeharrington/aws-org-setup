@@ -178,6 +178,8 @@ test('AgentCore Package and Deploy buildspecs block non-compliant templates and 
     for (const bad of [
       { Resources: { V: { Type: 'AWS::EC2::VPC' } } },
       { Resources: { R: { Type: 'AWS::BedrockAgentCore::Runtime', Properties: { NetworkConfiguration: { NetworkMode: 'PUBLIC' } } } } },
+      { Resources: { C: { Type: 'AWS::BedrockAgentCore::CodeInterpreterCustom', Properties: { NetworkConfiguration: { NetworkMode: 'SANDBOX' } } } } },
+      { Resources: { B: { Type: 'AWS::BedrockAgentCore::BrowserCustom', Properties: { NetworkConfiguration: { NetworkMode: 'PUBLIC' } } } } },
       { Resources: { G: { Type: 'AWS::BedrockAgentCore::Gateway', Properties: {} } } },
     ]) {
       writeFileSync(join(dir, 'cdk.out', 'App.template.json'), JSON.stringify(bad));

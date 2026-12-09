@@ -345,6 +345,37 @@ seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `Depend
   `team-a-tooling` (`Source -> Package -> Dev` succeeded against CodeArtifact). `verify:identity-center` (15/15),
   `verify:phase8` (14/14), and `verify:agentcore:e2e` (19/19) all pass.
 
+## Wave 1 probe: CodeInterpreter/Browser VPC, Config recording & Bedrock model allowlist (2026-12-08)
+
+- **Built-in SYSTEM tools (`aws.codeinterpreter.v1`, `aws.browser.v1`):** `ListCodeInterpreters(type=SYSTEM)` and
+  `ListBrowsers(type=SYSTEM)` return AWS-owned non-VPC tools (`arn:aws:bedrock-agentcore:<region>:aws:code-interpreter/aws.codeinterpreter.v1`
+  and `arn:aws:bedrock-agentcore:<region>:aws:browser/aws.browser.v1`). Enforcing VPC-only execution requires BOTH
+  denying `CreateCodeInterpreter` / `CreateBrowser` when `bedrock-agentcore:subnets` is null AND denying session/stream
+  actions (`StartCodeInterpreterSession`, `InvokeCodeInterpreter`, `StartBrowserSession`,
+  `ConnectBrowserAutomationStream`, `UpdateBrowserStream`) on `arn:aws:bedrock-agentcore:*:aws:*`.
+- **Live session-policy verification (`team-a-dev`):** `Null: { "bedrock-agentcore:subnets": "true" }` explicitly denies
+  `CreateCodeInterpreter(PUBLIC)`, `CreateCodeInterpreter(SANDBOX)`, and `CreateBrowser(PUBLIC)` (no `Update*` API
+  exists; network config is immutable). `CreateCodeInterpreter(VPC)` on `/lz/network/subnet-ids` +
+  `RuntimeSecurityGroup` succeeds, reaches `READY` in ~10s, executes Python (`print(6 * 7)` -> `42` in 54ms), and
+  deletes cleanly.
+- **AWS Config recording:** `PutConfigurationRecorder` in `us-east-1` accepts `AWS::BedrockAgentCore::CodeInterpreterCustom`,
+  `AWS::BedrockAgentCore::BrowserCustom`, and `AWS::BedrockAgentCore::Memory`; `AWSConfigServiceRolePolicy` already
+  grants `GetCodeInterpreter`, `ListCodeInterpreters`, `GetBrowser`, `ListBrowsers`, `GetMemory`, and `ListMemories`.
+- **Bedrock model allowlist SCP:** `Deny` on `bedrock:InvokeModel*` with `NotResource` for
+  `arn:aws:bedrock:*:*:inference-profile/us.amazon.nova-lite-v1:0` and
+  `arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0` allows `Converse(us.amazon.nova-lite-v1:0)` (`200`) and
+  denies `Converse(us.amazon.nova-micro-v1:0)` (`403 AccessDeniedException`).
+- **Wave 1 deployment & live e2e (`2026-12-08`):** deployed `lz-service-control-policies` (`RequireRuntimeVpc` extended
+  to `CreateCodeInterpreter`/`CreateBrowser`, `DenyBuiltInNonVpcTools`, `AllowOnlyApprovedModels`, Access Analyzer 0
+  findings at `3,521 / 5,120` chars), `lz-agentcore-baseline` (`CodeInterpreterCustom`, `BrowserCustom`, `Memory`
+  recorded), `lz-agentcore-compliance` (`lz-agentcore-ac06-vpc-egress` + API Gateway REST check in
+  `lz-agentcore-ac03-tool-invokers`), and `lz-service-catalog` (`v2` starter pipelines, provisioned in `team-a-tooling`).
+  Published `@lz/agentcore-constructs@0.2.2` (`AgentMemory`, `memoryActorId`, `AgentCodeInterpreter`,
+  `addApiGatewayTool`, `addOpenApiTool`, `addMcpServerTarget`) to CodeArtifact. API Gateway `RestApi` proxy methods
+  exposed through `addApiGatewayTool` must declare `methodResponses` (so OpenAPI stage export includes `responses`) and
+  must not duplicate schema query parameters in `allowedQueryParameters`. Wave 1 live e2e suite (`test/e2e/agentcore.test.ts`,
+  `4/4`), `verify:phase8` (`14/14`), and `scan:agentcore` (`0` non-compliant) all pass.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.
@@ -357,3 +388,7 @@ seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `Depend
   Delivery Source"). Replacing a delivery source (new logical ID or name) needs two deploys: remove it, then add the new one.
 - Nova Lite raises `ModelErrorException` ("invalid sequence as part of ToolUse") when a prompt asks for a tool argument
   that isn't in the schema. Agents use greedy decoding (`temperature` 0, `topK` 1) and must handle the error.
+- CloudFormation's `AWS::Config::OrganizationConfigRule` in-place `UPDATE` handler omits `ExcludedAccounts` from
+  `PutOrganizationConfigRule` when `ExcludedAccounts` is unchanged, resetting exclusions to `[]` across the org (causing
+  `InsufficientPermission` in management/tooling). Change rule metadata by replacing the rule (new construct ID & name,
+  e.g. `lz-agentcore-ac06-vpc-egress`) so CloudFormation runs `CREATE` + `DELETE` instead of an in-place update.

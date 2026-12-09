@@ -12,10 +12,16 @@ export interface AgentCoreConfig {
    * service-linked role StackSet: Config refuses to delete its role while the recorder exists.
    */
   readonly teams: readonly AgentCoreTeamConfig[];
+  /** Approved Bedrock model or inference-profile IDs allowed by `lz-agentcore-guardrails` (`APPROVED_BEDROCK_MODELS` by default). */
+  readonly approvedModels?: readonly string[];
 }
+
+/** Default approved Bedrock inference-profile / model IDs for AgentCore-enabled accounts. */
+export const APPROVED_BEDROCK_MODELS = ['us.amazon.nova-lite-v1:0'] as const;
 
 export const agentCoreConfig: AgentCoreConfig = {
   teams: [{ name: 'team-a', environments: ['dev', 'stg', 'prd'] }],
+  approvedModels: APPROVED_BEDROCK_MODELS,
 };
 
 /** What the recorder records and the organization rules evaluate. No AWS::Lambda::Function: deploys change it constantly. */
@@ -24,6 +30,9 @@ export const AGENTCORE_RESOURCE_TYPES = [
   'AWS::BedrockAgentCore::Gateway',
   'AWS::BedrockAgentCore::GatewayTarget',
   'AWS::BedrockAgentCore::Policy',
+  'AWS::BedrockAgentCore::CodeInterpreterCustom',
+  'AWS::BedrockAgentCore::BrowserCustom',
+  'AWS::BedrockAgentCore::Memory',
 ];
 
 export const CONFIG_RECORDER_NAME = 'lz-recorder';
@@ -48,6 +57,21 @@ export const AGENTCORE_GUARDRAILS_SCP_NAME = 'lz-agentcore-guardrails';
 export const approvedDiscoveryUrls = (config: LandingZoneConfig) => [
   `https://cognito-idp.${config.homeRegion}.amazonaws.com/${config.homeRegion}_*/.well-known/openid-configuration`,
 ];
+
+/** Expands model / cross-Region inference-profile IDs into inference-profile and underlying foundation-model ARNs for SCP `NotResource`. */
+export function approvedBedrockModelArns(models: readonly string[] = APPROVED_BEDROCK_MODELS): string[] {
+  return [
+    ...new Set(
+      models.flatMap((model) => {
+        const foundation = model.replace(/^(us|eu|apac|global)\./, '');
+        return [
+          `arn:aws:bedrock:*:*:inference-profile/${model}`,
+          `arn:aws:bedrock:*::foundation-model/${foundation}`,
+        ];
+      }),
+    ),
+  ];
+}
 
 /** Account names of the enabled environments, e.g. "team-a-dev". */
 export function agentCoreAccountNames(agentCore: AgentCoreConfig): string[] {

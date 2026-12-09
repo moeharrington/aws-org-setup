@@ -206,8 +206,13 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
   `ConditionExpression` (`attribute_not_exists(id) OR status = FAILED`) allows `FAILED` items to re-run while skipping
   `IN_PROGRESS` and `SUCCEEDED` duplicates.
 - **Compliance & telemetry:** `lz-agentcore-security-changes` in each enabled account forwards AgentCore control-plane
-  and Config-recorder CloudTrail mutations to `lz-alerts`. Run `npm run scan:agentcore` from management (`lz-admin`) to
-  evaluate AC-01, AC-02, AC-03, and AC-06 across enabled accounts.
+  and Config-recorder CloudTrail mutations to `lz-alerts`. `lz-agentcore-guardrails` enforces VPC mode on Runtimes,
+  Code Interpreters, and Browsers (blocking non-VPC AWS built-in tools) and restricts `bedrock:InvokeModel*` to
+  `APPROVED_BEDROCK_MODELS` (`config/agentcore.ts`). `@lz/agentcore-constructs` (`0.2.2`) also provides `AgentMemory`
+  (`memoryActorId` isolation, 7-day default expiry), `AgentCodeInterpreter` (VPC-isolated), and `AgentGateway` adapters
+  for IAM-authenticated API Gateway REST APIs (`addApiGatewayTool`), OpenAPI schemas (`addOpenApiTool`), and remote MCP
+  servers (`addMcpServerTarget`). Run `npm run scan:agentcore` from management (`lz-admin`) to evaluate AC-01, AC-02,
+  AC-03, and AC-06 across enabled accounts.
 - **Retention & budgets:** PoC defaults use 3-day Config/CloudTrail retention, 7-day gateway/Lambda/DynamoDB TTL
   retention, and $10/$40 monthly budgets (alerts, not hard caps). Confirm production log retention and budget sizing
   before wider workload onboarding. Terminate a starter product to delete the pipeline while retaining the repository;

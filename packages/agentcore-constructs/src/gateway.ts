@@ -1,4 +1,5 @@
 import { RemovalPolicy, Stack } from 'aws-cdk-lib';
+import type { IRestApi } from 'aws-cdk-lib/aws-apigateway';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import type { IFunction } from 'aws-cdk-lib/aws-lambda';
@@ -88,6 +89,105 @@ export class AgentGateway extends Construct {
     return target;
   }
 
+  /**
+   * Publishes IAM-authenticated API Gateway REST operations as MCP tools invoked solely by this gateway's role.
+   * Each exposed `RestApi` method must declare at least one `methodResponses` entry (e.g. `{ statusCode: '200' }`) so
+   * API Gateway's OpenAPI stage export includes `responses`.
+   */
+  addApiGatewayTool(
+    targetName: string,
+    options: {
+      restApi: IRestApi;
+      stage?: string;
+      toolFilters: agentcore.ApiGatewayToolFilter[];
+      toolOverrides?: agentcore.ApiGatewayToolOverride[];
+      allowedRequestHeaders?: string[];
+      allowedQueryParameters?: string[];
+    },
+  ) {
+    if (this.protocol !== 'mcp') throw new Error(`${this.node.path}: API Gateway tools need an mcp gateway`);
+    const metadataConfiguration =
+      options.allowedRequestHeaders || options.allowedQueryParameters
+        ? { allowedRequestHeaders: options.allowedRequestHeaders, allowedQueryParameters: options.allowedQueryParameters }
+        : undefined;
+    const target = this.gateway.addApiGatewayTarget(`${pascal(targetName)}Target`, {
+      gatewayTargetName: targetName,
+      restApi: options.restApi,
+      stage: options.stage,
+      apiGatewayToolConfiguration: { toolFilters: options.toolFilters, toolOverrides: options.toolOverrides },
+      credentialProviderConfigurations: [agentcore.GatewayCredentialProvider.fromIamRole()],
+      metadataConfiguration,
+    });
+    if (options.restApi.deploymentStage) target.node.addDependency(options.restApi.deploymentStage);
+    this.ensureRolePolicyBefore(target);
+    this.targets.set(targetName, target);
+    return target;
+  }
+
+  /** Publishes an OpenAPI schema as MCP tools using the gateway's IAM role (or an explicit credential provider). */
+  addOpenApiTool(
+    targetName: string,
+    options: {
+      apiSchema: agentcore.ApiSchema;
+      credentialProvider?: agentcore.ICredentialProviderConfig;
+      validateOpenApiSchema?: boolean;
+      allowedRequestHeaders?: string[];
+      allowedQueryParameters?: string[];
+    },
+  ) {
+    if (this.protocol !== 'mcp') throw new Error(`${this.node.path}: OpenAPI tools need an mcp gateway`);
+    const target = this.gateway.addOpenApiTarget(`${pascal(targetName)}Target`, {
+      gatewayTargetName: targetName,
+      apiSchema: options.apiSchema,
+      validateOpenApiSchema: options.validateOpenApiSchema,
+      credentialProviderConfigurations: [options.credentialProvider ?? agentcore.GatewayCredentialProvider.fromIamRole()],
+    });
+    if (options.allowedRequestHeaders || options.allowedQueryParameters) {
+      (target.node.defaultChild as agentcore.CfnGatewayTarget).metadataConfiguration = {
+        allowedRequestHeaders: options.allowedRequestHeaders,
+        allowedQueryParameters: options.allowedQueryParameters,
+      };
+    }
+    this.ensureRolePolicyBefore(target);
+    this.targets.set(targetName, target);
+    return target;
+  }
+
+  /** Connects a remote HTTPS MCP server (such as another `AgentGateway`) as a governed target on this MCP gateway. */
+  addMcpServerTarget(
+    targetName: string,
+    options: {
+      endpoint: string;
+      /** When fronting another AgentCore Gateway over SigV4, pass its ARN to grant `InvokeGateway` to this gateway's role. */
+      gatewayArn?: string;
+      credentialProvider?: agentcore.ICredentialProviderConfig;
+      allowedRequestHeaders?: string[];
+    },
+  ) {
+    if (this.protocol !== 'mcp') throw new Error(`${this.node.path}: MCP server targets need an mcp gateway`);
+    const { region } = Stack.of(this);
+    if (options.gatewayArn) {
+      this.gateway.role.addToPrincipalPolicy(
+        new iam.PolicyStatement({ actions: agentcore.GATEWAY_INVOKE_PERMS, resources: [options.gatewayArn] }),
+      );
+    }
+    const target = this.gateway.addMcpServerTarget(`${pascal(targetName)}Target`, {
+      gatewayTargetName: targetName,
+      endpoint: options.endpoint,
+      credentialProviderConfigurations: [
+        options.credentialProvider ?? agentcore.GatewayCredentialProvider.fromIamRole({ service: 'bedrock-agentcore', region }),
+      ],
+    });
+    if (options.allowedRequestHeaders) {
+      (target.node.defaultChild as agentcore.CfnGatewayTarget).metadataConfiguration = {
+        allowedRequestHeaders: options.allowedRequestHeaders,
+      };
+    }
+    this.ensureRolePolicyBefore(target);
+    this.targets.set(targetName, target);
+    return target;
+  }
+
   /** Routes `<url>/<targetName>/invocations` to the Runtime and adds this gateway to the Runtime's allowed callers. */
   addRuntimeTarget(targetName: string, runtime: AgentRuntime, options: { allowedRequestHeaders?: string[] } = {}) {
     if (this.protocol !== 'http') throw new Error(`${this.node.path}: Runtime targets need an http gateway`);
@@ -162,6 +262,11 @@ export class AgentGateway extends Construct {
     // Creating a policy validates its actions against the gateway's targets.
     policy.node.addDependency(target);
     return policy;
+  }
+
+  private ensureRolePolicyBefore(target: Construct) {
+    const defaultPolicy = this.gateway.role.node.tryFindChild('DefaultPolicy');
+    if (defaultPolicy) target.node.addDependency(defaultPolicy);
   }
 }
 
