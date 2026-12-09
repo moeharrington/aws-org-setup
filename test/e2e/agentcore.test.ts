@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { App, CfnOutput, Duration, Stack } from 'aws-cdk-lib';
+import { App, CfnOutput, DefaultStackSynthesizer, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
 import * as apigw from 'aws-cdk-lib/aws-apigateway';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as iam from 'aws-cdk-lib/aws-iam';
@@ -31,7 +34,15 @@ import {
   waitUntilStackCreateComplete,
   waitUntilStackDeleteComplete,
 } from '@aws-sdk/client-cloudformation';
-import { CloudWatchLogsClient, DescribeLogStreamsCommand, FilterLogEventsCommand, GetLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
+import * as cdkLogs from 'aws-cdk-lib/aws-logs';
+import {
+  CloudWatchLogsClient,
+  DeleteLogGroupCommand,
+  DescribeLogGroupsCommand,
+  DescribeLogStreamsCommand,
+  FilterLogEventsCommand,
+  GetLogEventsCommand,
+} from '@aws-sdk/client-cloudwatch-logs';
 import { CodeBuildClient, UpdateProjectCommand } from '@aws-sdk/client-codebuild';
 import { CodeCommitClient, DeleteRepositoryCommand, GetBranchCommand, GetRepositoryCommand } from '@aws-sdk/client-codecommit';
 import {
@@ -46,6 +57,7 @@ import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
 import { DescribeRuleCommand, EventBridgeClient, ListTargetsByRuleCommand, TestEventPatternCommand } from '@aws-sdk/client-eventbridge';
 import { AddPermissionCommand, InvokeCommand, LambdaClient, RemovePermissionCommand } from '@aws-sdk/client-lambda';
 import { OrganizationsClient, paginateListAccounts } from '@aws-sdk/client-organizations';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
   DescribeRecordCommand,
   ProvisionProductCommand,
@@ -59,7 +71,17 @@ import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { landingZoneConfig } from '../../config/landing-zone';
 import { ORGANIZATION_ACCESS_ROLE_NAME } from '../../lib/accounts-stack';
 import { CATALOG_PRODUCTS } from '../../lib/service-catalog-stack';
-import { AgentCodeInterpreter, AgentGateway, AgentMemory, memoryActorId } from '../../packages/agentcore-constructs/src';
+import {
+  A2A_CORRELATION_HEADER,
+  A2A_HEADERS,
+  A2A_HOP_HEADER,
+  AgentCodeInterpreter,
+  AgentGateway,
+  AgentMemory,
+  AgentRuntime,
+  INVOKE_AGENT,
+  memoryActorId,
+} from '../../packages/agentcore-constructs/src';
 import { assumeRole, errorName, ssoRoleCredentials, type Credentials } from '../integration/helpers';
 import { bearerMcp, bearerPost, invocationsUrl, mcp, region, signedPost, starterContext } from './agentcore-client';
 
@@ -959,5 +981,336 @@ describe(`P4 human-approval workflow (${ACCOUNT})`, () => {
     const ledger = await ledgerItem(pRace.requestId);
     assert.equal(ledger?.amountCents?.N, '3100');
     assert.equal((await requestItem(pRace.requestId))?.status?.S, 'EXECUTED');
+  });
+});
+
+describe('Wave 3: Cross-account MCP tools (team-a-dev -> team-a-stg) & A2A supervisor-to-specialist delegation', () => {
+  const suffix = randomUUID().slice(0, 6);
+  const stgStackName = `agentcore-e2e-w3-stg-${suffix}`;
+  const devStackName = `agentcore-e2e-w3-dev-${suffix}`;
+  const specialistRoleName = `w3-spec-role-${suffix}`;
+  let tempDir: string;
+  let devAccount: string;
+  let stgAccount: string;
+  let stgAdmin: Credentials;
+  let stgCfn: CloudFormationClient;
+  let devCfn: CloudFormationClient;
+  let stgExecRoleArn: string;
+  let devExecRoleArn: string;
+  let stgOut: Record<string, string>;
+  let devOut: Record<string, string>;
+  let caller: Credentials;
+
+  const deployFixtureStack = async (
+    app: App,
+    stackName: string,
+    cfn: CloudFormationClient,
+    creds: Credentials,
+    execRoleArn: string,
+  ): Promise<Record<string, string>> => {
+    const assembly = app.synth();
+    const assetsManifest = JSON.parse(readFileSync(join(assembly.directory, `${stackName}.assets.json`), 'utf8'));
+    const s3 = new S3Client({ region, credentials: creds });
+    for (const [, asset] of Object.entries<any>(assetsManifest.files ?? {})) {
+      if (asset.source?.packaging !== 'zip') continue;
+      const srcDir = join(assembly.directory, asset.source.path);
+      const zipFile = join(tempDir, `${asset.source.path}.zip`);
+      execFileSync('zip', ['-X', '-q', '-r', zipFile, '.'], { cwd: srcDir });
+      const body = readFileSync(zipFile);
+      for (const dest of Object.values<any>(asset.destinations ?? {})) {
+        await s3.send(new PutObjectCommand({ Bucket: dest.bucketName, Key: dest.objectKey, Body: body }));
+      }
+    }
+
+    const template = assembly.getStackByName(stackName).template;
+    for (const k of Object.keys(template.Parameters ?? {})) {
+      if (k.startsWith('BootstrapVersion')) delete template.Parameters[k];
+    }
+    delete template.Rules;
+
+    await cfn.send(
+      new CreateStackCommand({
+        StackName: stackName,
+        TemplateBody: JSON.stringify(template),
+        Capabilities: ['CAPABILITY_IAM', 'CAPABILITY_NAMED_IAM'],
+        RoleARN: execRoleArn,
+      }),
+    );
+    try {
+      await waitUntilStackCreateComplete({ client: cfn, maxWaitTime: 900 }, { StackName: stackName });
+    } catch (err) {
+      const { StackEvents = [] } = await cfn.send(new DescribeStackEventsCommand({ StackName: stackName }));
+      const reasons = StackEvents.filter((e) => e.ResourceStatus?.includes('FAILED')).map((e) => `${e.LogicalResourceId}: ${e.ResourceStatusReason}`);
+      throw new Error(`Stack ${stackName} failed (${reasons.join('; ')}): ${String(err)}`);
+    }
+    const { Stacks } = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
+    return Object.fromEntries((Stacks![0].Outputs ?? []).map((o) => [o.OutputKey!, o.OutputValue!]));
+  };
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), `w3-e2e-${suffix}-`));
+    const ids = new Map<string, string>();
+    for await (const page of paginateListAccounts({ client: new OrganizationsClient({ region }) }, {})) {
+      for (const account of page.Accounts ?? []) ids.set(account.Name!, account.Id!);
+    }
+    devAccount = ids.get('team-a-dev')!;
+    stgAccount = ids.get('team-a-stg')!;
+    stgAdmin = await assumeRole({
+      RoleArn: `arn:aws:iam::${stgAccount}:role/${ORGANIZATION_ACCESS_ROLE_NAME}`,
+      RoleSessionName: 'agentcore-e2e-w3-stg-admin',
+    });
+    stgCfn = new CloudFormationClient({ region, credentials: stgAdmin });
+    devCfn = new CloudFormationClient({ region, credentials: admin });
+    stgExecRoleArn = `arn:aws:iam::${stgAccount}:role/cdk-lz-cfn-exec-role-${stgAccount}-${region}`;
+    devExecRoleArn = `arn:aws:iam::${devAccount}:role/cdk-lz-cfn-exec-role-${devAccount}-${region}`;
+
+    // 1. Deploy governed MCP gateway in team-a-stg permitting only team-a-dev's specialist Runtime role ARN.
+    const stgApp = new App({ outdir: join(tempDir, 'out-stg'), context: { '@aws-cdk/core:bootstrapQualifier': 'lz' } });
+    const stgStack = new Stack(stgApp, stgStackName, {
+      env: { account: stgAccount, region },
+      synthesizer: new DefaultStackSynthesizer({ qualifier: 'lz' }),
+    });
+    iam.PermissionsBoundary.of(stgStack).apply(iam.ManagedPolicy.fromManagedPolicyName(stgStack, 'Boundary', 'lz-workload-boundary'));
+
+    const partnerTool = new cdkLambda.Function(stgStack, 'PartnerCatalogTool', {
+      runtime: cdkLambda.Runtime.NODEJS_22_X,
+      architecture: cdkLambda.Architecture.ARM_64,
+      handler: 'index.handler',
+      code: cdkLambda.Code.fromInline(
+        `exports.handler = async (event) => ({ account: "${stgAccount}", sku: String(event?.sku || "UNKNOWN"), status: "IN_STOCK" });`,
+      ),
+      logGroup: new cdkLogs.LogGroup(stgStack, 'PartnerCatalogToolLogs', {
+        retention: cdkLogs.RetentionDays.ONE_WEEK,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+    });
+    const stgGateway = new AgentGateway(stgStack, 'StgMcp', { gatewayName: `w3-stg-mcp-${suffix}`, protocol: 'mcp' });
+    stgGateway.addLambdaTool('catalog', {
+      fn: partnerTool,
+      tools: [
+        {
+          name: 'get_partner_catalog',
+          description: 'Fetch partner stock status from team-a-stg.',
+          inputSchema: {
+            type: agentcore.SchemaDefinitionType.OBJECT,
+            properties: { sku: { type: agentcore.SchemaDefinitionType.STRING, description: 'SKU code' } },
+            required: ['sku'],
+          },
+        },
+      ],
+    });
+    stgGateway.permitRoles('allow-dev-specialist', 'catalog', ['get_partner_catalog'], [
+      `arn:aws:sts::${devAccount}:assumed-role/${specialistRoleName}`,
+    ]);
+    new CfnOutput(stgStack, 'GatewayUrl', { value: stgGateway.url });
+    new CfnOutput(stgStack, 'GatewayArn', { value: stgGateway.arn });
+    stgOut = await deployFixtureStack(stgApp, stgStackName, stgCfn, stgAdmin, stgExecRoleArn);
+
+    // 2. Build shared Python _bundle once and deploy Supervisor + Specialist Runtimes + HTTP mesh gateway in team-a-dev.
+    const agentDir = join(tempDir, 'agent');
+    const bundleDir = join(agentDir, '_bundle');
+    mkdirSync(bundleDir, { recursive: true });
+    const reqFile = join(__dirname, '..', '..', 'starters', 'agentcore', 'event-driven-agent', 'agent', 'requirements.txt');
+    execFileSync(
+      'python3',
+      [
+        '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', '--no-compile',
+        '--platform', 'manylinux2014_aarch64', '--python-version', '3.13', '--implementation', 'cp', '--only-binary=:all:',
+        '--target', bundleDir, '-r', reqFile,
+      ],
+      { stdio: 'inherit' },
+    );
+    writeFileSync(
+      join(bundleDir, 'main.py'),
+      [
+        'import json, os, urllib.error, urllib.request, uuid',
+        'import boto3',
+        'from bedrock_agentcore.runtime import BedrockAgentCoreApp',
+        'from botocore.auth import SigV4Auth',
+        'from botocore.awsrequest import AWSRequest',
+        '',
+        'REGION = os.environ["AWS_REGION"]',
+        'CORR_HEADER = os.environ["A2A_CORRELATION_HEADER"]',
+        'HOP_HEADER = os.environ["A2A_HOP_HEADER"]',
+        'MAX_HOPS = int(os.environ.get("A2A_MAX_HOPS", "2"))',
+        'TIMEOUT_SECONDS = int(os.environ.get("A2A_TIMEOUT_SECONDS", "30"))',
+        'ROLE_KIND = os.environ["AGENT_ROLE"]',
+        'app = BedrockAgentCoreApp()',
+        'session = boto3.Session(region_name=REGION)',
+        '',
+        'def _parse(ctype, text):',
+        '    if not text: return None',
+        '    if "text/event-stream" in ctype:',
+        '        evs = [json.loads(l[5:]) for l in text.splitlines() if l.startswith("data:")]',
+        '        return evs[-1] if evs else None',
+        '    try: return json.loads(text)',
+        '    except ValueError: return text',
+        '',
+        'def _signed_post(url, body, extra_headers=None, timeout=TIMEOUT_SECONDS):',
+        '    data = json.dumps(body).encode()',
+        '    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **(extra_headers or {})}',
+        '    signed = AWSRequest(method="POST", url=url, data=data, headers=headers)',
+        '    SigV4Auth(session.get_credentials().get_frozen_credentials(), "bedrock-agentcore", REGION).add_auth(signed)',
+        '    req = urllib.request.Request(url, data=data, headers=dict(signed.headers), method="POST")',
+        '    try:',
+        '        with urllib.request.urlopen(req, timeout=timeout) as resp:',
+        '            return resp.status, _parse(resp.headers.get("Content-Type", ""), resp.read().decode()), dict(resp.headers)',
+        '    except urllib.error.HTTPError as err:',
+        '        return err.code, _parse(err.headers.get("Content-Type", ""), err.read().decode()), {}',
+        '',
+        '@app.entrypoint',
+        'def invoke(payload, context):',
+        '    req_headers = {k.lower(): v for k, v in (context.request_headers or {}).items()}',
+        '    corr_id = req_headers.get(CORR_HEADER.lower()) or str(uuid.uuid4())',
+        '    hop = int(req_headers.get(HOP_HEADER.lower(), "0"))',
+        '    if ROLE_KIND == "supervisor":',
+        '        if hop >= MAX_HOPS:',
+        '            return {"error": "hop_budget_exceeded", "correlationId": corr_id, "hop": hop, "maxHops": MAX_HOPS}',
+        '        target_url = f"{os.environ[\'MESH_GATEWAY_URL\'].rstrip(\'/\')}/specialist/invocations"',
+        '        st, body, _ = _signed_post(target_url, {"sku": payload.get("sku", "SKU-DEFAULT")}, {CORR_HEADER: corr_id, HOP_HEADER: str(hop + 1)})',
+        '        return {"role": "supervisor", "correlationId": corr_id, "hop": hop, "specialistStatus": st, "specialist": body}',
+        '    if hop > MAX_HOPS:',
+        '        return {"error": "hop_budget_exceeded", "correlationId": corr_id, "hop": hop, "maxHops": MAX_HOPS}',
+        '    mcp_url = os.environ["CROSS_ACCOUNT_MCP_URL"]',
+        '    _, _, ih = _signed_post(mcp_url, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "w3-spec", "version": "1"}}})',
+        '    sid = ih.get("Mcp-Session-Id") or ih.get("mcp-session-id")',
+        '    extra = {"Mcp-Session-Id": sid} if sid else {}',
+        '    _signed_post(mcp_url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, extra)',
+        '    st, body, _ = _signed_post(mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "catalog___get_partner_catalog", "arguments": {"sku": payload.get("sku", "SKU-DEFAULT")}}}, extra)',
+        '    return {"role": "specialist", "correlationId": corr_id, "hop": hop, "mcpStatus": st, "mcp": body}',
+        '',
+        'if __name__ == "__main__":',
+        '    app.run()',
+        '',
+      ].join('\n'),
+    );
+
+    const devApp = new App({ outdir: join(tempDir, 'out-dev'), context: { '@aws-cdk/core:bootstrapQualifier': 'lz' } });
+    const devStack = new Stack(devApp, devStackName, {
+      env: { account: devAccount, region },
+      synthesizer: new DefaultStackSynthesizer({ qualifier: 'lz' }),
+    });
+    iam.PermissionsBoundary.of(devStack).apply(iam.ManagedPolicy.fromManagedPolicyName(devStack, 'Boundary', 'lz-workload-boundary'));
+
+    const ingress = new AgentGateway(devStack, 'Ingress', { gatewayName: `w3-ing-${suffix}`, protocol: 'http' });
+    const specialists = new AgentGateway(devStack, 'Specialists', { gatewayName: `w3-spec-gw-${suffix}`, protocol: 'http' });
+    const specialist = new AgentRuntime(devStack, 'Specialist', {
+      runtimeName: `w3_spec_${suffix}`,
+      roleName: specialistRoleName,
+      codePath: agentDir,
+      acceptDelegation: { maxHops: 2, timeoutSeconds: 150 },
+      environmentVariables: { AGENT_ROLE: 'specialist', CROSS_ACCOUNT_MCP_URL: stgOut.GatewayUrl },
+    });
+    AgentGateway.grantInvokeByArn(specialist.role, stgOut.GatewayArn);
+
+    const supervisor = new AgentRuntime(devStack, 'Supervisor', {
+      runtimeName: `w3_sup_${suffix}`,
+      codePath: agentDir,
+      acceptDelegation: { maxHops: 2, timeoutSeconds: 150 },
+      environmentVariables: { AGENT_ROLE: 'supervisor', MESH_GATEWAY_URL: specialists.url },
+    });
+
+    const callerRole = new iam.Role(devStack, 'CallerRole', { assumedBy: new iam.AccountPrincipal(devAccount) });
+    const unpermittedCrossAcctRole = new iam.Role(devStack, 'UnpermittedCrossAcctRole', { assumedBy: new iam.AccountPrincipal(devAccount) });
+    AgentGateway.grantInvokeByArn(unpermittedCrossAcctRole, stgOut.GatewayArn);
+
+    ingress.addRuntimeTarget('supervisor', supervisor, { allowedRequestHeaders: [...A2A_HEADERS] });
+    ingress.grantInvoke(callerRole);
+    ingress.permitRoles('allow-caller', 'supervisor', [INVOKE_AGENT], [callerRole]);
+    specialists.grantInvoke(callerRole);
+    specialists.delegateToRuntime('specialist', specialist, [supervisor], { maxHops: 2, timeoutSeconds: 150 });
+
+    new CfnOutput(devStack, 'IngressUrl', { value: ingress.url });
+    new CfnOutput(devStack, 'SpecialistsUrl', { value: specialists.url });
+    new CfnOutput(devStack, 'CallerRoleArn', { value: callerRole.roleArn });
+    new CfnOutput(devStack, 'UnpermittedCrossAcctRoleArn', { value: unpermittedCrossAcctRole.roleArn });
+    new CfnOutput(devStack, 'SupervisorRuntimeArn', { value: supervisor.arn });
+    new CfnOutput(devStack, 'SpecialistRuntimeArn', { value: specialist.arn });
+
+    devOut = await deployFixtureStack(devApp, devStackName, devCfn, admin, devExecRoleArn);
+    caller = await assumeRole({ RoleArn: devOut.CallerRoleArn, RoleSessionName: 'agentcore-e2e-w3-caller' }, admin);
+  });
+
+  after(async () => {
+    if (devCfn) {
+      await devCfn.send(new DeleteStackCommand({ StackName: devStackName, RoleARN: devExecRoleArn })).catch(() => {});
+      await waitUntilStackDeleteComplete({ client: devCfn, maxWaitTime: 600 }, { StackName: devStackName }).catch(() => {});
+      const devLogs = new CloudWatchLogsClient({ region, credentials: admin });
+      const { logGroups = [] } = await devLogs
+        .send(new DescribeLogGroupsCommand({ logGroupNamePrefix: `/aws/bedrock-agentcore/runtimes/w3_` }))
+        .catch(() => ({ logGroups: [] }));
+      for (const lg of logGroups) {
+        if (lg.logGroupName?.includes(suffix)) {
+          await devLogs.send(new DeleteLogGroupCommand({ logGroupName: lg.logGroupName })).catch(() => {});
+        }
+      }
+    }
+    if (stgCfn) {
+      await stgCfn.send(new DeleteStackCommand({ StackName: stgStackName, RoleARN: stgExecRoleArn })).catch(() => {});
+      await waitUntilStackDeleteComplete({ client: stgCfn, maxWaitTime: 300 }, { StackName: stgStackName }).catch(() => {});
+    }
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test('A2A supervisor delegates to specialist with correlation-ID & hop propagation, invoking cross-account MCP in team-a-stg', async () => {
+    const corrId = `corr-w3-${randomUUID()}`;
+    const res = await signedPost(
+      invocationsUrl(devOut.IngressUrl, 'supervisor'),
+      { sku: 'SKU-777' },
+      caller,
+      { [A2A_CORRELATION_HEADER]: corrId },
+    );
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.body?.role, 'supervisor');
+    assert.equal(res.body?.correlationId, corrId);
+    assert.equal(res.body?.hop, 0);
+    assert.equal(res.body?.specialistStatus, 200, JSON.stringify(res.body));
+    assert.equal(res.body?.specialist?.role, 'specialist');
+    assert.equal(res.body?.specialist?.correlationId, corrId, 'correlation ID must propagate across A2A hop');
+    assert.equal(res.body?.specialist?.hop, 1, 'hop counter must increment on delegation');
+    assert.equal(res.body?.specialist?.mcpStatus, 200);
+    assert.deepEqual(toolResult({ body: res.body?.specialist?.mcp }), {
+      account: stgAccount,
+      sku: 'SKU-777',
+      status: 'IN_STOCK',
+    });
+  });
+
+  test('hop-budget exhaustion, unauthorized A2A caller, cross-account unpermitted caller, and direct Runtime bypasses all fail', async () => {
+    // 1. Hop budget exhausted at ingress (`hop == maxHops == 2`) refuses further delegation without calling specialist.
+    const exhausted = await signedPost(
+      invocationsUrl(devOut.IngressUrl, 'supervisor'),
+      { sku: 'SKU-LOOP' },
+      caller,
+      { [A2A_CORRELATION_HEADER]: 'corr-loop', [A2A_HOP_HEADER]: '2' },
+    );
+    assert.equal(exhausted.status, 200, exhausted.text);
+    assert.equal(exhausted.body?.error, 'hop_budget_exceeded');
+    assert.equal(exhausted.body?.hop, 2);
+    assert.equal(exhausted.body?.specialist, undefined);
+
+    // 2. Caller permitted on `supervisor` cannot bypass supervisor to invoke `specialist` on the specialists gateway.
+    const bypassSupervisor = await signedPost(invocationsUrl(devOut.SpecialistsUrl, 'specialist'), { sku: 'SKU-BYPASS' }, caller);
+    assert.equal(bypassSupervisor.status, 403, bypassSupervisor.text);
+
+    // 3. Direct InvokeAgentRuntime bypass fails on both Supervisor and Specialist Runtimes even for account admin.
+    assert.equal(await invokeRuntimeDirectly(admin, devOut.SupervisorRuntimeArn), 'AccessDeniedException');
+    assert.equal(await invokeRuntimeDirectly(admin, devOut.SpecialistRuntimeArn), 'AccessDeniedException');
+
+    // 4. Unpermitted cross-account role in team-a-dev (with identity InvokeGateway grant) is denied by stg Gateway ResourcePolicy.
+    const rogueCross = await assumeRole(
+      { RoleArn: devOut.UnpermittedCrossAcctRoleArn, RoleSessionName: 'agentcore-e2e-w3-rogue' },
+      admin,
+    );
+    const crossInit = await signedPost(
+      stgOut.GatewayUrl,
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'rogue', version: '1' } } },
+      rogueCross,
+    );
+    assert.equal(crossInit.status, 403, crossInit.text);
+
+    // 5. Same-account unpermitted principal in team-a-stg is denied by Cedar ENFORCE policy.
+    const stgSession = await mcp(stgOut.GatewayUrl, stgAdmin);
+    assert.equal(toolResult(await stgSession.callTool('catalog___get_partner_catalog', { sku: 'SKU-777' })), undefined);
   });
 });

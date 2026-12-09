@@ -1,14 +1,84 @@
-import { RemovalPolicy, Stack } from 'aws-cdk-lib';
+import { Lazy, RemovalPolicy, Stack, Token } from 'aws-cdk-lib';
 import type { IRestApi } from 'aws-cdk-lib/aws-apigateway';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import type { IFunction } from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
-import type { AgentRuntime } from './runtime';
+import {
+  A2A_CORRELATION_HEADER,
+  A2A_HEADERS,
+  A2A_HOP_HEADER,
+  validateDelegationBudget,
+  type A2ADelegationBudget,
+} from './a2a';
+import { AgentRuntime } from './runtime';
 
 /** Policy action of a Runtime target on an HTTP gateway. */
 export const INVOKE_AGENT = 'POST:/invocations';
+
+/** Same-account `iam.IRole` or an explicit IAM role ARN / STS assumed-role ARN (`arn:aws:sts::<account>:assumed-role/<role>`). */
+export type PermittedRolePrincipal = iam.IRole | string;
+
+export interface ResolvedRolePrincipal {
+  readonly assumedRoleArn: string;
+  readonly crossAccount?: {
+    readonly accountId: string;
+    readonly iamRolePatterns: string[];
+  };
+}
+
+/**
+ * Resolves a local `iam.IRole` or cross-account IAM/STS role ARN into the STS assumed-role `IamEntity` ID evaluated by
+ * AgentCore Gateway Cedar policies (`arn:aws:sts::<account>:assumed-role/<roleName>`) plus any cross-account IAM
+ * resource-policy conditions required for `bedrock-agentcore:InvokeGateway`.
+ */
+export function resolveRolePrincipal(principal: PermittedRolePrincipal, gatewayAccount: string): ResolvedRolePrincipal {
+  if (typeof principal !== 'string') {
+    const roleAccount = principal.env?.account;
+    const isCross =
+      Boolean(roleAccount) &&
+      !Token.isUnresolved(roleAccount) &&
+      !Token.isUnresolved(gatewayAccount) &&
+      roleAccount !== gatewayAccount;
+    const acct = isCross ? roleAccount : gatewayAccount;
+    return {
+      assumedRoleArn: `arn:aws:sts::${acct}:assumed-role/${principal.roleName}`,
+      ...(isCross ? { crossAccount: { accountId: roleAccount, iamRolePatterns: [principal.roleArn] } } : {}),
+    };
+  }
+
+  const stsMatch = /^arn:(aws[a-z-]*):sts::(\d{12}):assumed-role\/([^/]+)(?:\/.*)?$/.exec(principal);
+  if (stsMatch) {
+    const [, part, acct, roleName] = stsMatch;
+    const isCross = Token.isUnresolved(gatewayAccount) || acct !== gatewayAccount;
+    return {
+      assumedRoleArn: `arn:${part}:sts::${acct}:assumed-role/${roleName}`,
+      ...(isCross
+        ? {
+            crossAccount: {
+              accountId: acct,
+              iamRolePatterns: [`arn:${part}:iam::${acct}:role/${roleName}`, `arn:${part}:iam::${acct}:role/*/${roleName}`],
+            },
+          }
+        : {}),
+    };
+  }
+
+  const iamMatch = /^arn:(aws[a-z-]*):iam::(\d{12}):role\/(?:.+\/)?([^/]+)$/.exec(principal);
+  if (iamMatch) {
+    const [, part, acct, roleName] = iamMatch;
+    const isCross = Token.isUnresolved(gatewayAccount) || acct !== gatewayAccount;
+    return {
+      assumedRoleArn: `arn:${part}:sts::${acct}:assumed-role/${roleName}`,
+      ...(isCross ? { crossAccount: { accountId: acct, iamRolePatterns: [principal] } } : {}),
+    };
+  }
+
+  throw new Error(
+    `Invalid role principal '${principal}': expected IAM role ARN (arn:aws:iam::<account>:role/<name>) or STS assumed-role ARN (arn:aws:sts::<account>:assumed-role/<name>)`,
+  );
+}
 
 export interface AgentGatewayProps {
   readonly gatewayName: string;
@@ -28,10 +98,22 @@ export interface AgentGatewayProps {
  * application logs go to a log group with a short retention.
  */
 export class AgentGateway extends Construct {
+  /** Grants `bedrock-agentcore:InvokeGateway` on a remote/cross-account gateway ARN to a local IAM principal. */
+  static grantInvokeByArn(grantee: iam.IGrantable, gatewayArn: string): iam.Grant {
+    return iam.Grant.addToPrincipal({
+      grantee,
+      actions: agentcore.GATEWAY_INVOKE_PERMS,
+      resourceArns: [gatewayArn],
+    });
+  }
+
   readonly gateway: agentcore.Gateway;
   readonly policyEngine: agentcore.PolicyEngine;
   private readonly protocol: AgentGatewayProps['protocol'];
   private readonly targets = new Map<string, Construct>();
+  private readonly crossAccountIds = new Set<string>();
+  private readonly crossAccountRolePatterns = new Set<string>();
+  private gatewayResourcePolicy?: agentcore.CfnResourcePolicy;
 
   constructor(scope: Construct, id: string, props: AgentGatewayProps) {
     super(scope, id);
@@ -58,6 +140,10 @@ export class AgentGateway extends Construct {
     agentcore.configureLoggingDelivery(this.gateway, this.gateway.gatewayArn, [
       { logType: agentcore.LogType.APPLICATION_LOGS, destination: agentcore.LoggingDestination.cloudWatchLogs(logGroup) },
     ]);
+  }
+
+  get arn(): string {
+    return this.gateway.gatewayArn;
   }
 
   get url(): string {
@@ -200,15 +286,59 @@ export class AgentGateway extends Construct {
       credentialProviderConfigurations: [{ credentialProviderType: 'GATEWAY_IAM_ROLE' }],
       metadataConfiguration: options.allowedRequestHeaders ? { allowedRequestHeaders: options.allowedRequestHeaders } : undefined,
     });
+    this.ensureRolePolicyBefore(target);
+    const runtimePolicy = runtime.node.tryFindChild('ResourcePolicy');
+    if (runtimePolicy) target.node.addDependency(runtimePolicy);
     this.targets.set(targetName, target);
     return target;
   }
 
-  /** Allows these IAM roles (SigV4 callers) to call the target's actions (tool names, or `INVOKE_AGENT`). */
-  permitRoles(policyName: string, targetName: string, actions: string[], roles: iam.IRole[]) {
+  /**
+   * Wires governed A2A delegation from one or more supervisor Runtimes (or roles) to a specialist `AgentRuntime`
+   * through this HTTP gateway: propagates `A2A_HEADERS` (`Correlation-Id`, `Agent-Hop`), sets hop/timeout budget env
+   * vars on supervisor Runtimes, grants gateway IAM invoke, and permits only those supervisors in Cedar.
+   */
+  delegateToRuntime(
+    targetName: string,
+    specialist: AgentRuntime,
+    supervisors: Array<AgentRuntime | iam.IRole>,
+    options: A2ADelegationBudget & { policyName?: string; allowedRequestHeaders?: string[] } = {},
+  ) {
+    const budget = validateDelegationBudget(options);
+    const headers = [...new Set([...A2A_HEADERS, ...(options.allowedRequestHeaders ?? [])])];
+    const target = this.addRuntimeTarget(targetName, specialist, { allowedRequestHeaders: headers });
+    const supervisorRoles = supervisors.map((s) => {
+      if (s instanceof AgentRuntime) {
+        s.addEnvironment('A2A_CORRELATION_HEADER', A2A_CORRELATION_HEADER);
+        s.addEnvironment('A2A_HOP_HEADER', A2A_HOP_HEADER);
+        s.addEnvironment('A2A_MAX_HOPS', String(budget.maxHops));
+        s.addEnvironment('A2A_TIMEOUT_SECONDS', String(budget.timeoutSeconds));
+        this.grantInvoke(s.role);
+        return s.role;
+      }
+      this.grantInvoke(s);
+      return s;
+    });
+    this.permitRoles(options.policyName ?? `a2a-${targetName}`, targetName, [INVOKE_AGENT], supervisorRoles);
+    return target;
+  }
+
+  /**
+   * Allows these IAM roles (same-account `iam.IRole` or cross-account `arn:aws:sts::<account>:assumed-role/<role>` /
+   * `arn:aws:iam::<account>:role/<role>`) to call the target's actions. Cross-account principals also get a scoped
+   * `AWS::BedrockAgentCore::ResourcePolicy` on this gateway so AWS IAM permits `bedrock-agentcore:InvokeGateway`.
+   */
+  permitRoles(policyName: string, targetName: string, actions: string[], roles: PermittedRolePrincipal[]) {
     const { account } = Stack.of(this);
-    // The gateway sees an assumed-role ARN without the session name.
-    const ids = roles.map((role) => `principal.id == "arn:aws:sts::${account}:assumed-role/${role.roleName}"`);
+    const resolved = roles.map((role) => resolveRolePrincipal(role, account));
+    for (const r of resolved) {
+      if (r.crossAccount) {
+        this.crossAccountIds.add(r.crossAccount.accountId);
+        for (const p of r.crossAccount.iamRolePatterns) this.crossAccountRolePatterns.add(p);
+        this.ensureCrossAccountResourcePolicy();
+      }
+    }
+    const ids = resolved.map((r) => `principal.id == "${r.assumedRoleArn}"`);
     return this.permit(policyName, targetName, actions, 'IamEntity', ids.join(' ||\n  '));
   }
 
@@ -267,6 +397,30 @@ export class AgentGateway extends Construct {
   private ensureRolePolicyBefore(target: Construct) {
     const defaultPolicy = this.gateway.role.node.tryFindChild('DefaultPolicy');
     if (defaultPolicy) target.node.addDependency(defaultPolicy);
+  }
+
+  private ensureCrossAccountResourcePolicy() {
+    if (this.gatewayResourcePolicy) return;
+    // L1: Gateway L2 has no resource-policy API; required by AWS IAM for cross-account InvokeGateway callers.
+    this.gatewayResourcePolicy = new agentcore.CfnResourcePolicy(this, 'ResourcePolicy', {
+      resourceArn: this.gateway.gatewayArn,
+      policy: Lazy.string({
+        produce: () =>
+          Stack.of(this).toJsonString({
+            Version: '2012-10-17',
+            Statement: [
+              {
+                Sid: 'AllowPermittedCrossAccountRoles',
+                Effect: 'Allow',
+                Principal: { AWS: [...this.crossAccountIds].sort().map((a) => `arn:aws:iam::${a}:root`) },
+                Action: 'bedrock-agentcore:InvokeGateway',
+                Resource: this.gateway.gatewayArn,
+                Condition: { ArnLike: { 'aws:PrincipalArn': [...this.crossAccountRolePatterns].sort() } },
+              },
+            ],
+          }),
+      }),
+    });
   }
 }
 

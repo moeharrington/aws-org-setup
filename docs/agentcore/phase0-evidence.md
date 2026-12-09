@@ -397,6 +397,30 @@ seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `Depend
   execution / non-approver / unauthenticated / direct-Runtime denials, tampered-payload / expired-TTL / 5-way concurrent
   race + replay single-use guarantees) all pass.
 
+## Wave 3: Multi-agent (A2A) delegation & cross-account MCP tools (`@lz/agentcore-constructs@0.3.1`, 2026-12-09)
+
+- **Cross-account Gateway IAM + Cedar (`AgentGateway.permitRoles` & `AgentGateway.grantInvokeByArn`):**
+  - Live probe confirmed AWS IAM requires BOTH identity-based `bedrock-agentcore:InvokeGateway` on the caller AND an
+    `AWS::BedrockAgentCore::ResourcePolicy` (`PutResourcePolicy`) on the target Gateway for cross-account SigV4 calls,
+    followed by Cedar `AgentCore::IamEntity` evaluation (`arn:aws:sts::<account>:assumed-role/<role>`).
+  - `AgentGateway.permitRoles` now accepts cross-account STS assumed-role ARNs or IAM role ARNs alongside local
+    `iam.IRole`s and lazily attaches a scoped `CfnResourcePolicy` (`Principal` `<callerAccount>:root` + `Condition`
+    `ArnLike` `aws:PrincipalArn` on the exact permitted role patterns, avoiding `MalformedPolicyDocument` deploy-order
+    coupling or stale `AROA*` IDs).
+- **Governed A2A supervisor -> specialist delegation (`AgentGateway.delegateToRuntime`, `AgentRuntime.acceptDelegation`):**
+  - Uses separate `Ingress` (external caller -> supervisor) and `Specialists` (supervisor -> specialist) HTTP gateways
+    in `ENFORCE` mode (putting both target and caller on the same `Gateway` L2 creates a CloudFormation dependency cycle
+    via `ServiceRole/DefaultPolicy`).
+  - Propagates `X-Amzn-Bedrock-AgentCore-Runtime-Custom-Correlation-Id` and
+    `X-Amzn-Bedrock-AgentCore-Runtime-Custom-Agent-Hop` with validated `maxHops` (`1..5`) and `timeoutSeconds`
+    (`5..180`) budgets while preserving AC-03 gateway-only `ResourcePolicy` on every Runtime.
+- **Live verification (`2026-12-09`):** published `@lz/agentcore-constructs@0.3.1` to CodeArtifact (`18/18` unit tests).
+  Wave 3 e2e suite (`2/2` in `test/e2e/agentcore.test.ts`, self-cleaning across `team-a-dev` and `team-a-stg` with zero
+  leftover stacks in `team-a-stg`) proved `Caller -> Ingress -> Supervisor (dev) -> Specialists -> Specialist (dev) ->
+  StgMcp (stg)` over VPC PrivateLink with correlation-ID & hop propagation, plus hop-budget exhaustion, caller
+  supervisor-bypass (`403`), unpermitted cross-account IAM caller (`403`), unpermitted same-account Cedar caller, and
+  direct `InvokeAgentRuntime` (`AccessDeniedException`) denials.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

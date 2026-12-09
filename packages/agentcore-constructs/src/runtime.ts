@@ -7,6 +7,13 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
 import { accountRuntimeSecurityGroup, accountVpc } from './account-vpc';
+import {
+  A2A_CORRELATION_HEADER,
+  A2A_HEADERS,
+  A2A_HOP_HEADER,
+  validateDelegationBudget,
+  type A2ADelegationBudget,
+} from './a2a';
 
 /** Every action that invokes a Runtime; the resource policy denies all of them to anyone but the allowed gateways. */
 export const RUNTIME_INVOKE_ACTIONS = [
@@ -22,6 +29,8 @@ export interface AgentRuntimeProps {
   readonly runtimeName: string;
   /** Directory with `main.py` (the entrypoint), any other `.py` modules and `requirements.txt`. */
   readonly codePath: string;
+  /** Optional explicit IAM execution role name (useful when cross-account gateways permit this Runtime's role ARN). */
+  readonly roleName?: string;
   /** @default the account VPC */
   readonly vpc?: ec2.IVpc;
   /** Bedrock model or inference profile IDs the agent may invoke, e.g. `us.amazon.nova-lite-v1:0`. */
@@ -29,6 +38,8 @@ export interface AgentRuntimeProps {
   readonly environmentVariables?: Record<string, string>;
   /** Request headers passed to the agent, e.g. one a gateway interceptor sets. */
   readonly allowlistedHeaders?: string[];
+  /** Enables governed A2A delegation headers (`Correlation-Id`, `Agent-Hop`) and sets `A2A_MAX_HOPS` on this Runtime. */
+  readonly acceptDelegation?: boolean | A2ADelegationBudget;
 }
 
 /**
@@ -38,10 +49,22 @@ export interface AgentRuntimeProps {
 export class AgentRuntime extends Construct {
   readonly runtime: agentcore.Runtime;
   private readonly gatewayRoles: iam.IRole[] = [];
+  private readonly envVars: Record<string, string>;
 
   constructor(scope: Construct, id: string, props: AgentRuntimeProps) {
     super(scope, id);
     const { account, region } = Stack.of(this);
+    this.envVars = { ...(props.environmentVariables ?? {}) };
+    const allowlisted = new Set(props.allowlistedHeaders ?? []);
+    if (props.acceptDelegation) {
+      const budget = validateDelegationBudget(typeof props.acceptDelegation === 'object' ? props.acceptDelegation : {});
+      for (const h of A2A_HEADERS) allowlisted.add(h);
+      this.envVars.A2A_CORRELATION_HEADER ??= A2A_CORRELATION_HEADER;
+      this.envVars.A2A_HOP_HEADER ??= A2A_HOP_HEADER;
+      this.envVars.A2A_MAX_HOPS ??= String(budget.maxHops);
+      this.envVars.A2A_TIMEOUT_SECONDS ??= String(budget.timeoutSeconds);
+    }
+
     // Pipeline builds pre-package `codePath/_bundle` once and promote those exact bytes across stages.
     const prebuilt = join(props.codePath, '_bundle');
     const agentRuntimeArtifact = existsSync(prebuilt)
@@ -64,9 +87,12 @@ export class AgentRuntime extends Construct {
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
         ...(props.vpc ? {} : { securityGroups: [accountRuntimeSecurityGroup(this)] }),
       }),
-      environmentVariables: props.environmentVariables,
-      requestHeaderConfiguration: props.allowlistedHeaders ? { allowlistedHeaders: props.allowlistedHeaders } : undefined,
+      environmentVariables: this.envVars,
+      requestHeaderConfiguration: allowlisted.size > 0 ? { allowlistedHeaders: [...allowlisted] } : undefined,
     });
+    if (props.roleName) {
+      (this.runtime.role.node.defaultChild as iam.CfnRole).roleName = props.roleName;
+    }
     for (const model of props.models ?? []) {
       const foundationModel = model.replace(/^(us|eu|apac|global)\./, '');
       this.runtime.addToRolePolicy(new iam.PolicyStatement({
@@ -110,6 +136,11 @@ export class AgentRuntime extends Construct {
 
   get arn(): string {
     return this.runtime.agentRuntimeArn;
+  }
+
+  /** Sets or updates a Runtime environment variable before synthesis. */
+  addEnvironment(key: string, value: string): void {
+    this.envVars[key] = value;
   }
 
   /** Lets the gateway's role, and only gateway roles, invoke this Runtime. */

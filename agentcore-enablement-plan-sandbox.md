@@ -307,8 +307,8 @@ Breadth first: every piece exists and works on the happy path plus the key denia
 
 ### Later work — Wave 3: Multi-agent (A2A) delegation & cross-account MCP tools
 
-- [ ] Extend `AgentGateway.permitRoles` to support explicit cross-account `IamEntity` role ARNs (`arn:aws:sts::<account>:assumed-role/<role>`) and A2A supervisor-to-specialist Runtime invocation helpers (correlation-ID propagation, bounded hop/timeout budgets).
-- [ ] Prove cross-account MCP tool sharing (`team-a-dev` Runtime calling a governed MCP Gateway in `team-a-stg`, which requires zero Runtime quota) and A2A supervisor -> specialist Runtime delegation in `team-a-dev` within `verify:agentcore:e2e`, including unauthorized cross-account caller and direct-Runtime bypass denials.
+- [x] Extend `AgentGateway.permitRoles` to support explicit cross-account `IamEntity` role ARNs (`arn:aws:sts::<account>:assumed-role/<role>`) and A2A supervisor-to-specialist Runtime invocation helpers (correlation-ID propagation, bounded hop/timeout budgets). (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-3-multi-agent-a2a-delegation--cross-account-mcp-tools-lzagentcore-constructs031-2026-12-09).)
+- [x] Prove cross-account MCP tool sharing (`team-a-dev` Runtime calling a governed MCP Gateway in `team-a-stg`, which requires zero Runtime quota) and A2A supervisor -> specialist Runtime delegation in `team-a-dev` within `verify:agentcore:e2e`, including unauthorized cross-account caller and direct-Runtime bypass denials. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-3-multi-agent-a2a-delegation--cross-account-mcp-tools-lzagentcore-constructs031-2026-12-09).)
 
 ### Later work — Wave 4: Container packaging profile, 3LO/OBO & Agent Registry
 

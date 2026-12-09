@@ -11,6 +11,7 @@ import {
   unprotectedApiMethods,
 } from '../../lib/agentcore-evaluator/handler';
 import { PROTECTED_ROLE_PATTERNS } from '../../lib/workload-baseline-stack';
+import { resolveRolePrincipal, validateDelegationBudget } from '../../packages/agentcore-constructs/src';
 
 const role = (name: string) => `arn:aws:iam::111111111111:role/${name}`;
 const RUNTIME_ARN = 'arn:aws:bedrock-agentcore:us-east-1:111111111111:runtime/agent-abc';
@@ -125,5 +126,37 @@ describe('AC-03 tool invokers', () => {
     );
     const escaped = '{\\"Version\\":\\"2012-10-17\\",\\"Statement\\":[{\\"Effect\\":\\"Allow\\"}]}';
     assert.deepEqual(parseRestApiPolicy(escaped), { Version: '2012-10-17', Statement: [{ Effect: 'Allow' }] });
+  });
+});
+
+describe('Wave 3 cross-account principal & A2A budget helpers', () => {
+  test('resolves same-account and cross-account IAM/STS role principals and validates hop/timeout budgets', () => {
+    assert.deepEqual(
+      resolveRolePrincipal('arn:aws:sts::704428125865:assumed-role/SupervisorRole/sess-1', '784443058804'),
+      {
+        assumedRoleArn: 'arn:aws:sts::704428125865:assumed-role/SupervisorRole',
+        crossAccount: {
+          accountId: '704428125865',
+          iamRolePatterns: ['arn:aws:iam::704428125865:role/SupervisorRole', 'arn:aws:iam::704428125865:role/*/SupervisorRole'],
+        },
+      },
+    );
+    assert.deepEqual(
+      resolveRolePrincipal('arn:aws:iam::704428125865:role/team/SupervisorRole', '784443058804'),
+      {
+        assumedRoleArn: 'arn:aws:sts::704428125865:assumed-role/SupervisorRole',
+        crossAccount: {
+          accountId: '704428125865',
+          iamRolePatterns: ['arn:aws:iam::704428125865:role/team/SupervisorRole'],
+        },
+      },
+    );
+    assert.deepEqual(resolveRolePrincipal('arn:aws:sts::784443058804:assumed-role/LocalRole', '784443058804'), {
+      assumedRoleArn: 'arn:aws:sts::784443058804:assumed-role/LocalRole',
+    });
+    assert.throws(() => resolveRolePrincipal('not-an-arn', '784443058804'), /Invalid role principal/);
+    assert.deepEqual(validateDelegationBudget({}), { maxHops: 2, timeoutSeconds: 30 });
+    assert.throws(() => validateDelegationBudget({ maxHops: 0 }), /maxHops/);
+    assert.throws(() => validateDelegationBudget({ timeoutSeconds: 300 }), /timeoutSeconds/);
   });
 });
