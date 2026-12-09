@@ -8,7 +8,7 @@ import { AGENTCORE_ZIP_PACKAGE_BUILDSPEC, BRANCH_NAME_PATTERN, addDeliveryPipeli
 import { PlatformProductStack } from './platform-product-stack';
 import { REPOSITORY_NAME_CONSTRAINT, REPOSITORY_NAME_PATTERN } from './repository-product';
 
-export const AGENTCORE_STARTER_PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent'] as const;
+export const AGENTCORE_STARTER_PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent', 'approval-agent'] as const;
 export type AgentCoreStarterPattern = (typeof AGENTCORE_STARTER_PATTERNS)[number];
 export const STARTER_RELEASE_VERSION = 'v1';
 export const STARTER_RELEASE_DIR = join(__dirname, '..', '..', 'starters', 'releases', STARTER_RELEASE_VERSION);

@@ -2,7 +2,7 @@
   "version": "v1",
   "library": {
     "package": "@lz/agentcore-constructs",
-    "version": "0.1.0",
+    "version": "0.2.2",
     "registry": "https://lz-537184156408.d.codeartifact.us-east-1.amazonaws.com/npm/packages/"
   },
   "starters": {
@@ -17,6 +17,10 @@
     "event-driven-agent": {
       "zip": "event-driven-agent.zip",
       "sha256": "11327e633e354ec16f46b01cc926abf651ca45178fe3a2435764e359a7ee20f1"
+    },
+    "approval-agent": {
+      "zip": "approval-agent.zip",
+      "sha256": "098c4bf9619d13bdf0d82fa529d1c4e067b1f96647a61039b5724dd9a6a9aff6"
     }
   }
 }

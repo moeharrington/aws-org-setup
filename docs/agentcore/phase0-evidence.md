@@ -376,6 +376,27 @@ seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `Depend
   must not duplicate schema query parameters in `allowedQueryParameters`. Wave 1 live e2e suite (`test/e2e/agentcore.test.ts`,
   `4/4`), `verify:phase8` (`14/14`), and `scan:agentcore` (`0` non-compliant) all pass.
 
+## Wave 2: P4 human-approval workflow (`lz-approval-agent`, 2026-12-09)
+
+- **Separated proposal / human-decision / ACID-execution architecture (`starters/agentcore/approval-agent`):**
+  - `ProposalTool` (`proposals___propose_refund`, `proposals___get_approval_status`) has only `dynamodb:PutItem` /
+    `GetItem` on `approval-agent-requests` (writes `PENDING`, canonical `payloadSha256`, ≤24h `expiresAt` TTL) and zero
+    IAM access to `approval-agent-ledger` or `UpdateItem`.
+  - `ApprovalTool` (`approvals___decide_refund`) sits behind a separate Cognito `CUSTOM_JWT` MCP gateway
+    (`approval-agent-approvals`, `decide` scope granted only to `approvers` group via Pre-Token V2 trigger); its request
+    interceptor overwrites `X-Approver-Sub` from the verified JWT `sub`.
+  - `ExecutorTool` (`executor___execute_refund`) is permitted in Cedar solely to `ExecutorRole` (never `RuntimeRole`)
+    and uses `TransactWriteItems` to atomically transition `status: APPROVED -> EXECUTED` (checking `payloadSha256`,
+    `expiresAt > now`, and `attribute_exists(decidedBySub)`) while inserting the single-use `approval-agent-ledger`
+    record (`attribute_not_exists(ledgerId)`).
+- **Catalog & live verification (`2026-12-09`):** registered `lz-approval-agent` (`v2`) in `lz-service-catalog`,
+  provisioned `approval-agent` in `team-a-tooling`, and delivered through `Source -> Package -> Dev` into `team-a-dev`
+  (promotion manifest SHA-256 verified across `Package` and `Dev`). `verify:phase8` (`14/14`), `scan:agentcore` (`3`
+  Runtimes, `9` Gateways, `9` GatewayTargets, `6` Policies — `0` non-compliant), and P4 live e2e tests (`3/3` in
+  `test/e2e/agentcore.test.ts`: end-to-end human approval + forged-header overwrite, agent self-approval / pre-approval
+  execution / non-approver / unauthenticated / direct-Runtime denials, tampered-payload / expired-TTL / 5-way concurrent
+  race + replay single-use guarantees) all pass.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

@@ -71,6 +71,14 @@ export const CATALOG_PRODUCTS = {
       'AgentCore P3 starter (Event-driven agent with DLQ & idempotency): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
+  approvalAgent: {
+    name: 'lz-approval-agent',
+    version: 'v2',
+    previousVersions: ['v1'],
+    description:
+      'AgentCore P4 starter (Human-approval workflow): seeds a retained repository with separated proposal, Cognito approver ' +
+      'decision, and single-use ACID executor on @lz/agentcore-constructs, plus a ZIP-packaging Dev/Stg/Prd pipeline.',
+  },
   vpcEndpoint: {
     name: 'lz-vpc-endpoint',
     version: 'v1',
@@ -202,6 +210,7 @@ export class ServiceCatalogStack extends Stack {
       governedMcp: new AgentCoreStarterProduct(this, 'GovernedMcpProduct', { assetBucket: this.seedBucket, pattern: 'governed-mcp' }),
       userContextAgent: new AgentCoreStarterProduct(this, 'UserContextAgentProduct', { assetBucket: this.seedBucket, pattern: 'user-context-agent' }),
       eventDrivenAgent: new AgentCoreStarterProduct(this, 'EventDrivenAgentProduct', { assetBucket: this.seedBucket, pattern: 'event-driven-agent' }),
+      approvalAgent: new AgentCoreStarterProduct(this, 'ApprovalAgentProduct', { assetBucket: this.seedBucket, pattern: 'approval-agent' }),
       vpcEndpoint: new VpcEndpointProduct(this, 'VpcEndpointProduct'),
     };
 

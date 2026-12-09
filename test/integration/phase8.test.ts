@@ -216,6 +216,7 @@ describe('phase 8: self-service catalog (deployed)', () => {
         [CATALOG_PRODUCTS.governedMcp.name]: pipelineParams,
         [CATALOG_PRODUCTS.userContextAgent.name]: pipelineParams,
         [CATALOG_PRODUCTS.eventDrivenAgent.name]: pipelineParams,
+        [CATALOG_PRODUCTS.approvalAgent.name]: pipelineParams,
       };
       for (const product of ProductViewSummaries!.filter((p) => p.Name! in expectedParameters)) {
         const { LaunchPathSummaries } = await sc.send(new ListLaunchPathsCommand({ ProductId: product.ProductId }));

@@ -97,3 +97,26 @@ export async function mcp(url: string, credentials: Credentials) {
     callTool: (name: string, args: object) => call('tools/call', { name, arguments: args }),
   };
 }
+
+/** Minimal MCP-over-HTTP client authenticated with a Cognito Bearer JWT. */
+export async function bearerMcp(url: string, token?: string, extraHeaders: Record<string, string> = {}) {
+  let id = 0;
+  let sessionId: string | null = null;
+  const call = async (method: string, params: object, headers: Record<string, string> = {}) => {
+    const response = await bearerPost(
+      url,
+      { jsonrpc: '2.0', id: ++id, method, params },
+      token,
+      { ...(sessionId ? { 'mcp-session-id': sessionId } : {}), ...extraHeaders, ...headers },
+    );
+    sessionId = response.sessionId ?? sessionId;
+    return response;
+  };
+  const init = await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'agentcore-e2e', version: '1' } });
+  return {
+    init,
+    call,
+    listTools: () => call('tools/list', {}),
+    callTool: (name: string, args: object, headers: Record<string, string> = {}) => call('tools/call', { name, arguments: args }, headers),
+  };
+}

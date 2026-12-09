@@ -61,7 +61,7 @@ import { ORGANIZATION_ACCESS_ROLE_NAME } from '../../lib/accounts-stack';
 import { CATALOG_PRODUCTS } from '../../lib/service-catalog-stack';
 import { AgentCodeInterpreter, AgentGateway, AgentMemory, memoryActorId } from '../../packages/agentcore-constructs/src';
 import { assumeRole, errorName, ssoRoleCredentials, type Credentials } from '../integration/helpers';
-import { bearerPost, invocationsUrl, mcp, region, signedPost, starterContext } from './agentcore-client';
+import { bearerMcp, bearerPost, invocationsUrl, mcp, region, signedPost, starterContext } from './agentcore-client';
 
 // Pass 1 end-to-end suite for the AgentCore starters (agentcore-enablement-plan-sandbox.md): the allowed path of each
 // pattern works and the key denials hold. Run against the account in AGENTCORE_E2E_ACCOUNT (default team-a-dev).
@@ -69,6 +69,7 @@ const ACCOUNT = process.env.AGENTCORE_E2E_ACCOUNT ?? 'team-a-dev';
 const P1 = 'governed-mcp';
 const P2 = 'user-context-agent';
 const P3 = 'event-driven-agent';
+const P4 = 'approval-agent';
 
 const toolResult = (response: { body: any }) => {
   const result = response.body?.result ?? response.body?.response?.result;
@@ -84,7 +85,7 @@ const invokeRuntimeDirectly = (credentials: Credentials, runtimeArn: string) =>
 let admin: Credentials;
 let outputs: Record<string, Record<string, string>>;
 before(async () => {
-  ({ admin, outputs } = await starterContext(ACCOUNT, [P1, P2, P3]));
+  ({ admin, outputs } = await starterContext(ACCOUNT, [P1, P2, P3, P4]));
 });
 
 describe(`Controls (${ACCOUNT})`, () => {
@@ -456,7 +457,7 @@ describe('Catalog pipeline, promotion integrity, and lifecycle (dev & tooling)',
       return found;
     };
 
-    for (const repo of [P1, P2, P3]) {
+    for (const repo of [P1, P2, P3, P4]) {
       const [devM] = await manifestsInStreams(repo, 'deploy-dev');
       assert.ok(devM?.commitId, `missing ${repo} deploy-dev manifest`);
       if (repo !== P1) {
@@ -751,5 +752,212 @@ describe(`Wave 1: Memory, VPC Code Interpreter, model allowlist, and API-GW / re
 
     const directBypass = await fetch(`${w1.RestApiUrl}quotes?symbol=BYPASS`);
     assert.equal(directBypass.status, 403);
+  });
+});
+
+describe(`P4 human-approval workflow (${ACCOUNT})`, () => {
+  const idp = () => new CognitoIdentityProviderClient({ region, credentials: admin });
+  const ddb = () => new DynamoDBClient({ region, credentials: admin });
+  const approverUser = `agentcore-e2e-approver-${randomUUID().slice(0, 8)}`;
+  const requesterUser = `agentcore-e2e-requester-${randomUUID().slice(0, 8)}`;
+  let approver: { token: string; sub: string };
+  let requester: { token: string; sub: string };
+  let caller: Credentials;
+  let executor: Credentials;
+
+  const ledgerItem = async (ledgerId: string) =>
+    (await ddb().send(new GetItemCommand({ TableName: outputs[P4].LedgerTableName, Key: { ledgerId: { S: ledgerId } }, ConsistentRead: true }))).Item;
+  const requestItem = async (requestId: string) =>
+    (await ddb().send(new GetItemCommand({ TableName: outputs[P4].RequestsTableName, Key: { requestId: { S: requestId } }, ConsistentRead: true }))).Item;
+
+  before(async () => {
+    const { UserPoolId: pool, ApproverClientId: clientId, ApproversGroup, RequestersGroup, CallerRoleArn, ExecutorRoleArn } = outputs[P4];
+    caller = await assumeRole({ RoleArn: CallerRoleArn, RoleSessionName: 'agentcore-e2e-p4-caller' }, admin);
+    executor = await assumeRole({ RoleArn: ExecutorRoleArn, RoleSessionName: 'agentcore-e2e-p4-executor' }, admin);
+
+    for (const [username, group] of [
+      [approverUser, ApproversGroup],
+      [requesterUser, RequestersGroup],
+    ] as const) {
+      const password = `${randomBytes(12).toString('base64url')}aA1!`;
+      await idp().send(new AdminCreateUserCommand({ UserPoolId: pool, Username: username, MessageAction: 'SUPPRESS' }));
+      await idp().send(new AdminSetUserPasswordCommand({ UserPoolId: pool, Username: username, Password: password, Permanent: true }));
+      await idp().send(new AdminAddUserToGroupCommand({ UserPoolId: pool, Username: username, GroupName: group }));
+      const { AuthenticationResult } = await idp().send(
+        new InitiateAuthCommand({ AuthFlow: 'USER_PASSWORD_AUTH', ClientId: clientId, AuthParameters: { USERNAME: username, PASSWORD: password } }),
+      );
+      const token = AuthenticationResult!.AccessToken!;
+      const info = { token, sub: JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()).sub };
+      if (username === approverUser) approver = info;
+      else requester = info;
+    }
+  });
+
+  after(async () => {
+    for (const username of [approverUser, requesterUser]) {
+      await idp().send(new AdminDeleteUserCommand({ UserPoolId: outputs[P4].UserPoolId, Username: username })).catch(() => {});
+    }
+  });
+
+  test('approved human flow: agent proposes PENDING refund, human approver approves (forged header ignored), and executor runs once', async () => {
+    const prompt = "Order ORD-9001 was double-charged 2500 cents. Propose a refund with reason 'duplicate charge'.";
+    const ask = await signedPost(invocationsUrl(outputs[P4].IngressGatewayUrl, outputs[P4].AgentTarget), { prompt }, caller);
+    assert.equal(ask.status, 200, ask.text);
+    assert.ok(ask.body.toolCalls?.includes('proposals___propose_refund'), JSON.stringify(ask.body));
+    const proposal = ask.body.proposals?.[0];
+    assert.equal(proposal?.status, 'PENDING');
+    assert.equal(proposal?.orderId, 'ORD-9001');
+    assert.equal(proposal?.amountCents, 2500);
+    assert.equal(await ledgerItem(proposal.requestId), undefined, 'no side effect before human approval');
+
+    const approvalsMcp = await bearerMcp(outputs[P4].ApprovalsGatewayUrl, approver.token);
+    const decided = toolResult(
+      await approvalsMcp.callTool('approvals___decide_refund', { requestId: proposal.requestId, decision: 'APPROVED', note: 'verified invoice' }, {
+        'X-Approver-Sub': 'forged-approver-id',
+      }),
+    );
+    assert.equal(decided?.status, 'APPROVED');
+    assert.equal(decided?.decidedBySub, approver.sub, 'interceptor must overwrite forged X-Approver-Sub header');
+
+    const execMcp = await mcp(outputs[P4].ToolsGatewayUrl, executor);
+    const executed = toolResult(
+      await execMcp.callTool('executor___execute_refund', {
+        requestId: proposal.requestId,
+        orderId: proposal.orderId,
+        amountCents: proposal.amountCents,
+        reason: proposal.reason,
+      }),
+    );
+    assert.equal(executed?.executed, true);
+    assert.equal(executed?.approvedBySub, approver.sub);
+
+    const ledger = await ledgerItem(proposal.requestId);
+    assert.equal(ledger?.amountCents?.N, '2500');
+    assert.equal(ledger?.approvedBySub?.S, approver.sub);
+    assert.equal((await requestItem(proposal.requestId))?.status?.S, 'EXECUTED');
+  });
+
+  test('agent self-approval, pre-approval execution, unauthenticated/non-approver approval, and direct Runtime calls all fail', async () => {
+    const toolsMcp = await mcp(outputs[P4].ToolsGatewayUrl, caller);
+    const proposal = toolResult(
+      await toolsMcp.callTool('proposals___propose_refund', { orderId: 'ORD-SELF-1', amountCents: 1200, reason: 'damaged box' }),
+    );
+    assert.equal(proposal?.status, 'PENDING');
+
+    // 1. Agent Runtime attempting to invoke executor___execute_refund or an approve tool is denied by Cedar.
+    const selfExec = await signedPost(
+      invocationsUrl(outputs[P4].IngressGatewayUrl, outputs[P4].AgentTarget),
+      {
+        tool: 'executor___execute_refund',
+        arguments: { requestId: proposal.requestId, orderId: 'ORD-SELF-1', amountCents: 1200, reason: 'damaged box' },
+      },
+      caller,
+    );
+    assert.equal(toolResult(selfExec), undefined, selfExec.text);
+
+    const selfApprove = await signedPost(
+      invocationsUrl(outputs[P4].IngressGatewayUrl, outputs[P4].AgentTarget),
+      { tool: 'proposals___approve_refund', arguments: { requestId: proposal.requestId } },
+      caller,
+    );
+    assert.equal(toolResult(selfApprove), undefined, selfApprove.text);
+
+    // 2. Trusted ExecutorRole cannot execute a PENDING (unapproved) request.
+    const execMcp = await mcp(outputs[P4].ToolsGatewayUrl, executor);
+    const premature = await execMcp.callTool('executor___execute_refund', {
+      requestId: proposal.requestId,
+      orderId: 'ORD-SELF-1',
+      amountCents: 1200,
+      reason: 'damaged box',
+    });
+    assert.equal(toolResult(premature), undefined, premature.text);
+
+    // 3. Unauthenticated, IAM SigV4, and non-approver (`requesters` group) callers cannot approve on ApprovalsGatewayUrl.
+    const unauth = await bearerMcp(outputs[P4].ApprovalsGatewayUrl);
+    assert.equal(unauth.init.status, 401);
+
+    const sigv4OnJwt = await signedPost(outputs[P4].ApprovalsGatewayUrl, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }, caller);
+    assert.equal(sigv4OnJwt.status, 401);
+
+    const nonApprover = await bearerMcp(outputs[P4].ApprovalsGatewayUrl, requester.token);
+    assert.equal(nonApprover.init.status, 403);
+
+    // 4. Direct Runtime bypass is denied even for account admin, and no side effect occurred.
+    assert.equal(await invokeRuntimeDirectly(admin, outputs[P4].RuntimeArn), 'AccessDeniedException');
+    assert.equal((await requestItem(proposal.requestId))?.status?.S, 'PENDING');
+    assert.equal(await ledgerItem(proposal.requestId), undefined);
+  });
+
+  test('tampered payload, expired request, and concurrent/replay execution fail without duplicate or unauthorized effects', async () => {
+    const toolsMcp = await mcp(outputs[P4].ToolsGatewayUrl, caller);
+    const approvalsMcp = await bearerMcp(outputs[P4].ApprovalsGatewayUrl, approver.token);
+    const execMcp = await mcp(outputs[P4].ToolsGatewayUrl, executor);
+
+    // 1. Tampered payload after human approval is rejected; ledger remains empty.
+    const pTamper = toolResult(
+      await toolsMcp.callTool('proposals___propose_refund', { orderId: 'ORD-TAMP-1', amountCents: 1500, reason: 'late shipment' }),
+    );
+    assert.equal(
+      toolResult(await approvalsMcp.callTool('approvals___decide_refund', { requestId: pTamper.requestId, decision: 'APPROVED' }))?.status,
+      'APPROVED',
+    );
+    const tampered = await execMcp.callTool('executor___execute_refund', {
+      requestId: pTamper.requestId,
+      orderId: 'ORD-TAMP-1',
+      amountCents: 9900,
+      reason: 'late shipment',
+    });
+    assert.equal(toolResult(tampered), undefined, tampered.text);
+    assert.equal(await ledgerItem(pTamper.requestId), undefined);
+
+    // 2. Expired request cannot be approved, and an approved request that expires before execution cannot be executed.
+    const pExpPending = toolResult(
+      await toolsMcp.callTool('proposals___propose_refund', { orderId: 'ORD-EXP-1', amountCents: 500, reason: 'expired pending', ttlSeconds: 2 }),
+    );
+    const pExpApproved = toolResult(
+      await toolsMcp.callTool('proposals___propose_refund', { orderId: 'ORD-EXP-2', amountCents: 600, reason: 'expired approved', ttlSeconds: 3 }),
+    );
+    assert.equal(
+      toolResult(await approvalsMcp.callTool('approvals___decide_refund', { requestId: pExpApproved.requestId, decision: 'APPROVED' }))?.status,
+      'APPROVED',
+    );
+    await sleep(3500);
+    assert.equal(
+      toolResult(await approvalsMcp.callTool('approvals___decide_refund', { requestId: pExpPending.requestId, decision: 'APPROVED' })),
+      undefined,
+    );
+    assert.equal(
+      toolResult(
+        await execMcp.callTool('executor___execute_refund', {
+          requestId: pExpApproved.requestId,
+          orderId: 'ORD-EXP-2',
+          amountCents: 600,
+          reason: 'expired approved',
+        }),
+      ),
+      undefined,
+    );
+    assert.equal(await ledgerItem(pExpPending.requestId), undefined);
+    assert.equal(await ledgerItem(pExpApproved.requestId), undefined);
+
+    // 3. Concurrent race + replay: 5 simultaneous executions on one APPROVED request -> exactly 1 succeeds, 4 + replay fail.
+    const pRace = toolResult(
+      await toolsMcp.callTool('proposals___propose_refund', { orderId: 'ORD-RACE-1', amountCents: 3100, reason: 'race test' }),
+    );
+    assert.equal(
+      toolResult(await approvalsMcp.callTool('approvals___decide_refund', { requestId: pRace.requestId, decision: 'APPROVED' }))?.status,
+      'APPROVED',
+    );
+    const execArgs = { requestId: pRace.requestId, orderId: 'ORD-RACE-1', amountCents: 3100, reason: 'race test' };
+    const raceSessions = await Promise.all(Array.from({ length: 5 }, () => mcp(outputs[P4].ToolsGatewayUrl, executor)));
+    const raceOutcomes = await Promise.all(raceSessions.map((s) => s.callTool('executor___execute_refund', execArgs)));
+    const successes = raceOutcomes.map(toolResult).filter(Boolean);
+    assert.equal(successes.length, 1, `expected exactly 1 winner across 5 concurrent executions, got ${successes.length}`);
+
+    const replay = await execMcp.callTool('executor___execute_refund', execArgs);
+    assert.equal(toolResult(replay), undefined, replay.text);
+    const ledger = await ledgerItem(pRace.requestId);
+    assert.equal(ledger?.amountCents?.N, '3100');
+    assert.equal((await requestItem(pRace.requestId))?.status?.S, 'EXECUTED');
   });
 });

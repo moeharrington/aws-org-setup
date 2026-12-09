@@ -20,7 +20,7 @@ const CONSTRUCTS_DIR = join(ROOT, 'packages', 'agentcore-constructs');
 const STARTERS_DIR = join(ROOT, 'starters', 'agentcore');
 const RELEASE_VERSION = 'v1';
 const RELEASE_DIR = join(ROOT, 'starters', 'releases', RELEASE_VERSION);
-const PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent'] as const;
+const PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent', 'approval-agent'] as const;
 const EXCLUDED = new Set(['node_modules', 'cdk.out', '.cdk.staging', '_bundle', 'release-manifest.json', 'vendor']);
 
 const sha256 = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
@@ -32,6 +32,7 @@ const stage = mkdtempSync(join(tmpdir(), 'lz-starters-'));
 try {
   mkdirSync(RELEASE_DIR, { recursive: true });
   const refreshLockfiles = process.argv.includes('--lockfiles');
+  const onlyArg = process.argv.find((a) => a.startsWith('--pattern='))?.split('=')[1];
   let userConfig: string | undefined;
 
   const ensureAuthConfig = () => {
@@ -57,19 +58,26 @@ try {
 
   for (const pattern of PATTERNS) {
     const starterDir = join(STARTERS_DIR, pattern);
+    const zipName = `${pattern}.zip`;
+    const zipPath = join(RELEASE_DIR, zipName);
+    if (onlyArg && onlyArg !== pattern && existsSync(zipPath)) {
+      startersManifest[pattern] = { zip: zipName, sha256: sha256(zipPath) };
+      continue;
+    }
     rmSync(join(starterDir, 'vendor'), { recursive: true, force: true });
     writeFileSync(join(starterDir, '.npmrc'), `${CODEARTIFACT_NPM_SCOPE}:registry=${registry}\n`);
-
-    const starterPkgPath = join(starterDir, 'package.json');
-    const starterPkg = JSON.parse(readFileSync(starterPkgPath, 'utf8'));
-    if (starterPkg.dependencies?.[constructsPkg.name] !== constructsPkg.version) {
-      starterPkg.dependencies[constructsPkg.name] = constructsPkg.version;
-      writeFileSync(starterPkgPath, `${JSON.stringify(starterPkg, null, 2)}\n`);
-    }
 
     const lockPath = join(starterDir, 'package-lock.json');
     const lockNeedsRefresh =
       refreshLockfiles || !existsSync(lockPath) || readFileSync(lockPath, 'utf8').includes('file:vendor/');
+
+    const starterPkgPath = join(starterDir, 'package.json');
+    const starterPkg = JSON.parse(readFileSync(starterPkgPath, 'utf8'));
+    if (lockNeedsRefresh && starterPkg.dependencies?.[constructsPkg.name] !== constructsPkg.version) {
+      starterPkg.dependencies[constructsPkg.name] = constructsPkg.version;
+      writeFileSync(starterPkgPath, `${JSON.stringify(starterPkg, null, 2)}\n`);
+    }
+
     if (lockNeedsRefresh) {
       rmSync(lockPath, { force: true });
       execFileSync('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', '--no-progress'], {
@@ -97,8 +105,6 @@ try {
       }
     };
     walk(zipStage);
-    const zipName = `${pattern}.zip`;
-    const zipPath = join(RELEASE_DIR, zipName);
     rmSync(zipPath, { force: true });
     execFileSync('zip', ['-X', '-q', zipPath, ...files], { cwd: zipStage });
     startersManifest[pattern] = { zip: zipName, sha256: sha256(zipPath) };
