@@ -2,8 +2,8 @@
 
 Each team has four AWS accounts: `<team>-dev`, `<team>-stg`, `<team>-prd` and `<team>-tooling`. Your code lives in a
 CodeCommit repository in tooling. A pipeline there deploys your CDK app to dev on every push, and to stg and prd after
-an approval. Only in dev can people change things by hand; stg, prd and tooling are read-only except for running the
-pipeline.
+an approval. Team operators make direct workload changes in dev. Deployments to stg and prd go through the pipeline,
+and tooling operators manage source and pipelines through their assigned roles.
 
 Sign in at https://d-9066647fd4.awsapps.com/start (region `us-east-1`).
 
@@ -12,6 +12,31 @@ Sign in at https://d-9066647fd4.awsapps.com/start (region `us-east-1`).
 | Viewer | all team accounts | read resources, stacks, pipelines, logs and costs |
 | Deployer | all team accounts | Viewer + create repositories and pipelines, push code, approve and retry pipeline stages |
 | DevPowerUser | dev only | change almost anything by hand (roles must keep the permissions boundary) |
+
+## Sandbox scope and trade-offs
+
+- **Account layout.** The sandbox uses five accounts. The original AWS Organizations account quota led us to consolidate
+  log archive and security tooling in the management account and keep separate Dev, Stg, Prd, and tooling accounts.
+  The consolidated functions share the management account's administrative boundary. Dedicated Log Archive and
+  Security Tooling accounts are the production design to revisit. [AWS management account guidance](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_best-practices_mgmt-acct.html)
+- **Availability and recovery.** The sandbox uses one Region (`us-east-1`) and one Availability Zone per team VPC
+  to control costs. A temporary Dev pilot verified independent deployments in Virginia and Oregon, including private
+  connectivity in two Oregon zones. Some starter DynamoDB tables are deleted with their stacks. A production rollout
+  needs workload retention and recovery targets. [Pilot evidence](docs/agentcore/phase0-evidence.md#regional-workload-pilot-2026-12-10) · [Starter data lifecycle](starters/agentcore/approval-agent/bin/app.ts)
+- **Audit coverage and retention.** The organization trail records management events. The sandbox uses a three-day
+  S3 expiry for CloudTrail and Config logs and a one-day CloudTrail compliance lock to keep storage costs low.
+  AgentCore Config checks cover selected resources and run on demand. [Security baseline](lib/security-baseline-stack.ts) · [Config coverage](docs/agentcore/phase0-evidence.md#decisions)
+- **Release approvals.** The sandbox demonstrates a minimal set of personas. Deployer can both push and approve.
+  The permission model can add dedicated author and approver roles when independent approval is required. [Permission sets](lib/identity-center-stack.ts)
+- **AgentCore validation.** The end-to-end tests use synthetic workloads in real AWS accounts. Runtime validation
+  ends in Dev because Stg and Prd have zero Runtime quota. The Gateway/MCP pattern was verified through Prd.
+  [Rollout evidence](docs/agentcore/phase0-evidence.md#pass-1-2026-12-04)
+- **Identity providers.** The examples use Cognito. AgentCore can use a compatible OAuth 2.0/OIDC provider that
+  supplies the issuer, claims, and flows the workload expects. IAM Identity Center can federate workforce sign-in
+  to the organization's IdP. [AgentCore identity](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/inbound-jwt-authorizer.html) · [Identity Center federation](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-idp.html)
+- **Source and delivery.** CodeCommit and CodePipeline were chosen for fast iteration. GitHub repositories and
+  GitHub Actions can take their place with updated catalog/CDK constructs and AWS role trust. Automatic creation
+  or seeding of GitHub repositories may need a custom resource. [GitHub Actions AWS federation](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
 
 ## 1. Create a repository and a pipeline (once per app)
 
@@ -99,7 +124,7 @@ If you use context lookups (e.g. `Vpc.fromLookup`), commit `cdk.context.json`.
 
 | Rule | Why |
 | --- | --- |
-| Deploy only to `LZ_TARGET_ACCOUNT` in `us-east-1` | Each stage can only use its own account's CDK roles, and only `us-east-1` is bootstrapped. |
+| Catalog pipelines deploy to `LZ_TARGET_ACCOUNT` in the home Region | Each stage can only use its own account's CDK roles. [Direct Dev deploys can use an opt-in Region](#8-optional-workload-regions-and-availability-zones). |
 | Every IAM role carries the `lz-workload-boundary` permissions boundary | Enforced by policy; the `cdk.json` context above adds it for you. |
 | No IAM users, access keys or console passwords | Use roles. |
 | No names starting with `lz-`, `cdk-lz-` or `StackSet-lz-` (stacks, roles), and no SSM parameters under `/lz/` or `/cdk-bootstrap/lz/` | These belong to the platform. CDK derives role names from the stack name, so a stack called `lz-…` fails. |
@@ -176,7 +201,7 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
 
 ### Network, shared package registry, packaging, and promotion
 
-- **One platform VPC per account:** `lz-<team>-network` provisions `lz-vpc` (isolated subnets, free S3 gateway endpoint,
+- **One platform VPC per enabled Region:** the landing zone provisions `lz-vpc` (isolated subnets, free S3 gateway endpoint,
   shared Runtime security group `/lz/network/runtime-security-group-id`). Teams cannot create or alter VPCs
   (`lz-network-guardrails`). Under **lz-account-services**, Deployers provision **lz-vpc-endpoint** (`Service`:
   `bedrock-runtime`, `bedrock-agentcore.gateway`, `logs`, `secretsmanager`, `ssm`, `sts`, `sqs`, `sns`, `events`,
@@ -214,7 +239,8 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
 - **Catalog & library upgrades:** updating a provisioned starter product updates only its delivery pipeline; CodeCommit
   `Code.S3` runs only on initial repository creation, so team commits are never overwritten. Platform publishes new
   `@lz/agentcore-constructs` versions via `npm run publish:constructs`; teams bump `"@lz/agentcore-constructs"` in
-  `package.json`, run `npm install --package-lock-only`, and push to `main`.
+  `package.json`, run `npm install --package-lock-only`, and push to `main`. Starter products at v4 pin `0.4.3`,
+  which uses all configured isolated subnets for AgentCore Runtime and Code Interpreter.
 - **Rollback & disable/revoke:** re-run a prior pipeline execution or revert the commit on `main` to roll back. For
   immediate containment, remove or forbid the caller in the gateway's `PolicyEngine` (takes effect in ~1–3s) or rotate
   the P2 `ExchangeClientSecret` in Secrets Manager (`UpdateSecret` / redeploy).
@@ -237,3 +263,17 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
   retention, and $10/$40 monthly budgets (alerts, not hard caps). Confirm production log retention and budget sizing
   before wider workload onboarding. Terminate a starter product to delete the pipeline while retaining the repository;
   workload stacks and Runtime log groups (`/aws/bedrock-agentcore/runtimes/*`) are deleted in the target account.
+
+## 8. Optional workload Regions and Availability Zones
+
+Set `homeNetwork` in [the landing zone config](config/landing-zone.ts) to add isolated subnets in the home Region.
+Keep the existing subnets in order when adding new ones. For an additional Region, add a `regionalWorkloads` entry
+with the team, environment, Region, VPC CIDR, and one subnet per Availability Zone ID. The management stack
+`lz-regional-workload-baseline` provisions the regional CDK bootstrap and private network for that environment.
+AgentCore Runtime and Code Interpreter use all configured regional subnets and the shared Runtime security group.
+CDK workloads that import the VPC with `accountVpc` should pass the account's Availability Zone names in the configured
+subnet order when using multiple subnets.
+
+Direct Dev deployments use `LZ_REGION` and the regional bootstrap. The home Region hosts the catalog, team pipelines,
+and AgentCore Config rules. Regional service rollouts, recovery, and application data replication have their own design
+and validation. [AgentCore supported Availability Zones](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-vpc.html#supported-availability-zones)

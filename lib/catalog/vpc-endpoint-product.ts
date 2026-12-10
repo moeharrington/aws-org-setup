@@ -3,7 +3,7 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { ProductStackProps } from 'aws-cdk-lib/aws-servicecatalog';
 import type { Construct } from 'constructs';
-import { ACCOUNT_NETWORK, platformParameterName } from '../../config/landing-zone';
+import { platformParameterName } from '../../config/landing-zone';
 import { PlatformProductStack } from './platform-product-stack';
 
 /** Supported interface VPC endpoint services (`com.amazonaws.<region>.<Service>`); provision one product per endpoint. */
@@ -35,13 +35,12 @@ export class VpcEndpointProduct extends PlatformProductStack {
 
     const network = (name: string) => ssm.StringParameter.valueForStringParameter(this, platformParameterName(`network/${name}`));
     const vpc = ec2.Vpc.fromVpcAttributes(this, 'Vpc', { vpcId: network('vpc-id'), availabilityZones: [Fn.select(0, Fn.getAzs())] });
-    const subnetIds = Fn.split(',', network('subnet-ids'), ACCOUNT_NETWORK.subnets.length);
-    // The AZ only groups subnets one per AZ in the L2; it isn't rendered.
-    const subnets = ACCOUNT_NETWORK.subnets.map(({ availabilityZoneId }, i) => {
-      const subnet = ec2.Subnet.fromSubnetAttributes(this, `Subnet${i}`, { subnetId: subnetIds[i], availabilityZone: availabilityZoneId });
-      Annotations.of(subnet).acknowledgeWarning('@aws-cdk/aws-ec2:noSubnetRouteTableId', 'Interface endpoints need no route table');
-      return subnet;
+    const subnetIds = Fn.split(',', network('subnet-ids'));
+    const subnet = ec2.Subnet.fromSubnetAttributes(this, 'Subnet0', {
+      subnetId: Fn.select(0, subnetIds),
+      availabilityZone: Fn.select(0, Fn.getAzs()),
     });
+    Annotations.of(subnet).acknowledgeWarning('@aws-cdk/aws-ec2:noSubnetRouteTableId', 'Interface endpoints need no route table');
     const securityGroup = new ec2.SecurityGroup(this, 'EndpointSecurityGroup', {
       vpc,
       description: 'Landing zone: HTTPS from the account VPC to this interface endpoint',
@@ -53,10 +52,12 @@ export class VpcEndpointProduct extends PlatformProductStack {
       vpc,
       service: new ec2.InterfaceVpcEndpointService(Fn.sub('com.amazonaws.${AWS::Region}.${Service}'), 443),
       privateDnsEnabled: true,
-      subnets: { subnets },
+      subnets: { subnets: [subnet] },
       securityGroups: [securityGroup],
       open: false,
     });
+    // The L2 selects a fixed array; CloudFormation can pass the complete regional parameter to EC2.
+    (endpoint.node.defaultChild as ec2.CfnVPCEndpoint).subnetIds = subnetIds;
 
     new CfnOutput(this, 'VpcEndpointId', { value: endpoint.vpcEndpointId });
   }

@@ -12,7 +12,7 @@ import { PackageRegistryStack } from './package-registry-stack';
 import { SecurityBaselineStack } from './security-baseline-stack';
 import { ServiceCatalogStack } from './service-catalog-stack';
 import { ServiceControlPoliciesStack } from './service-control-policies-stack';
-import { WorkloadBaselineStack } from './workload-baseline-stack';
+import { RegionalWorkloadBaselineStack, WorkloadBaselineStack } from './workload-baseline-stack';
 
 export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?: AgentCoreConfig) {
   const env: Environment = { account: config.managementAccountId, region: config.homeRegion };
@@ -92,6 +92,14 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
   // Service-managed StackSets need StackSets trusted access (organization services stack).
   workloadBaseline.addStackDependency(organizationServices);
 
+  const regionalWorkloadBaseline = config.regionalWorkloads?.length
+    ? new RegionalWorkloadBaselineStack(app, 'lz-regional-workload-baseline', {
+        env, tags, config, ouIds: organization.ouIds, accountIds: accounts.accountIds,
+        description: 'Landing zone: opt-in workload bootstrap and private networks in additional Regions',
+      })
+    : undefined;
+  regionalWorkloadBaseline?.addStackDependency(workloadBaseline);
+
   const serviceControlPolicies = new ServiceControlPoliciesStack(app, 'lz-service-control-policies', {
     env,
     tags,
@@ -167,6 +175,7 @@ export function buildLandingZone(app: App, config: LandingZoneConfig, agentCore?
     identityCenterAccess,
     securityBaseline,
     workloadBaseline,
+    ...(regionalWorkloadBaseline && { regionalWorkloadBaseline }),
     serviceControlPolicies,
     packageRegistry,
     serviceCatalog,

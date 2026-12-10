@@ -8,7 +8,7 @@ import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as ecr_assets from 'aws-cdk-lib/aws-ecr-assets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
-import { accountRuntimeSecurityGroup, accountVpc } from './account-vpc';
+import { accountIsolatedSubnetIds, accountRuntimeSecurityGroup, agentCoreAccountVpc } from './account-vpc';
 import {
   A2A_CORRELATION_HEADER,
   A2A_HEADERS,
@@ -40,7 +40,7 @@ interface AgentRuntimeBaseProps {
   readonly runtimeName: string;
   /** Optional explicit IAM execution role name (useful when cross-account gateways permit this Runtime's role ARN). */
   readonly roleName?: string;
-  /** @default the account VPC */
+  /** Existing VPC import for the account network. It must match the shared Runtime security group's VPC. */
   readonly vpc?: ec2.IVpc;
   /** Bedrock model or inference profile IDs the agent may invoke, e.g. `us.amazon.nova-lite-v1:0`. */
   readonly models?: string[];
@@ -130,17 +130,26 @@ export class AgentRuntime extends Construct {
             bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(codePath, dir) } },
           });
     }
+    const sharedSecurityGroup = accountRuntimeSecurityGroup(this);
     this.runtime = new agentcore.Runtime(this, 'Runtime', {
       runtimeName: props.runtimeName,
       agentRuntimeArtifact,
       networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(this, {
-        vpc: props.vpc ?? accountVpc(this),
+        vpc: props.vpc ?? agentCoreAccountVpc(this),
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
-        ...(props.vpc ? {} : { securityGroups: [accountRuntimeSecurityGroup(this)] }),
+        securityGroups: [sharedSecurityGroup],
       }),
       environmentVariables: this.envVars,
       requestHeaderConfiguration: allowlisted.size > 0 ? { allowlistedHeaders: [...allowlisted] } : undefined,
     });
+    if (!props.vpc) {
+      // The L2's subnet selection needs a fixed length. CloudFormation can resolve the full regional list at deploy time.
+      const runtime = this.runtime.node.defaultChild as agentcore.CfnRuntime;
+      runtime.networkConfiguration = {
+        networkMode: 'VPC',
+        networkModeConfig: { subnets: accountIsolatedSubnetIds(this), securityGroups: [sharedSecurityGroup.securityGroupId] },
+      };
+    }
     if (props.container) {
       ecrPullRepository?.grantPull(this.runtime.role);
       const defaultPolicy = this.runtime.role.node.tryFindChild('DefaultPolicy');

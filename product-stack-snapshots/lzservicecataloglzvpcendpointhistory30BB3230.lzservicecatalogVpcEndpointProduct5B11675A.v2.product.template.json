@@ -1,0 +1,112 @@
+{
+  "Parameters": {
+    "Service": {
+      "Type": "String",
+      "AllowedValues": [
+        "bedrock-runtime",
+        "bedrock-agentcore.gateway",
+        "logs",
+        "secretsmanager",
+        "ssm",
+        "sts",
+        "sqs",
+        "sns",
+        "events",
+        "kms",
+        "ecr.api",
+        "ecr.dkr"
+      ],
+      "Description": "AWS interface endpoint service suffix (com.amazonaws.<region>.<Service>), ~$7.20/month per AZ"
+    },
+    "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/lz/network/vpc-id"
+    },
+    "SsmParameterValuelznetworksubnetidsC96584B6F00A464EAD1953AFF4B05118Parameter": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/lz/network/subnet-ids"
+    },
+    "SsmParameterValuelznetworkvpccidrC96584B6F00A464EAD1953AFF4B05118Parameter": {
+      "Type": "AWS::SSM::Parameter::Value<String>",
+      "Default": "/lz/network/vpc-cidr"
+    }
+  },
+  "Resources": {
+    "EndpointSecurityGroupF840B798": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupDescription": "Landing zone: HTTPS from the account VPC to this interface endpoint",
+        "SecurityGroupEgress": [
+          {
+            "CidrIp": "255.255.255.255/32",
+            "Description": "Disallow all traffic",
+            "FromPort": 252,
+            "IpProtocol": "icmp",
+            "ToPort": 86
+          }
+        ],
+        "SecurityGroupIngress": [
+          {
+            "CidrIp": {
+              "Ref": "SsmParameterValuelznetworkvpccidrC96584B6F00A464EAD1953AFF4B05118Parameter"
+            },
+            "Description": {
+              "Fn::Join": [
+                "",
+                [
+                  "from ",
+                  {
+                    "Ref": "SsmParameterValuelznetworkvpccidrC96584B6F00A464EAD1953AFF4B05118Parameter"
+                  },
+                  ":443"
+                ]
+              ]
+            },
+            "FromPort": 443,
+            "IpProtocol": "tcp",
+            "ToPort": 443
+          }
+        ],
+        "VpcId": {
+          "Ref": "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter"
+        }
+      }
+    },
+    "EndpointEEF1FD8F": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "PrivateDnsEnabled": true,
+        "SecurityGroupIds": [
+          {
+            "Fn::GetAtt": [
+              "EndpointSecurityGroupF840B798",
+              "GroupId"
+            ]
+          }
+        ],
+        "ServiceName": {
+          "Fn::Sub": "com.amazonaws.${AWS::Region}.${Service}"
+        },
+        "SubnetIds": {
+          "Fn::Split": [
+            ",",
+            {
+              "Ref": "SsmParameterValuelznetworksubnetidsC96584B6F00A464EAD1953AFF4B05118Parameter"
+            }
+          ]
+        },
+        "VpcEndpointType": "Interface",
+        "VpcId": {
+          "Ref": "SsmParameterValuelznetworkvpcidC96584B6F00A464EAD1953AFF4B05118Parameter"
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "VpcEndpointId": {
+      "Value": {
+        "Ref": "EndpointEEF1FD8F"
+      }
+    }
+  }
+}

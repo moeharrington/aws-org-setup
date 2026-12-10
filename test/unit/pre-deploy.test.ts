@@ -11,7 +11,7 @@ import { App, DefaultStackSynthesizer, Stack } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { parse as parseYaml } from 'yaml';
 import { agentCoreConfig } from '../../config/agentcore';
-import { CDK_QUALIFIER, accountAssignments, landingZoneConfig } from '../../config/landing-zone';
+import { ACCOUNT_NETWORK, CDK_QUALIFIER, accountAssignments, landingZoneConfig } from '../../config/landing-zone';
 import { CHECKS } from '../../lib/agentcore-evaluator/handler';
 import {
   AGENTCORE_CONTAINER_DEPLOY_BUILDSPEC,
@@ -23,7 +23,7 @@ import { buildLandingZone } from '../../lib/landing-zone';
 import { CATALOG_PRODUCTS, PRODUCT_SNAPSHOT_DIRECTORY } from '../../lib/service-catalog-stack';
 import { CICD_ONLY_PERMISSION_SETS } from '../../lib/service-control-policies-stack';
 import { CDK_BOOTSTRAP_TEMPLATE_PATH } from '../../lib/workload-baseline-stack';
-import { AgentRuntime } from '../../packages/agentcore-constructs/src';
+import { AgentCodeInterpreter, AgentRuntime } from '../../packages/agentcore-constructs/src';
 
 // Same feature flags and bootstrap qualifier as `cdk synth`.
 const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
@@ -66,6 +66,42 @@ test('the bootstrap StackSet is the CDK CLI template plus only the workload boun
   assert.deepEqual(DependsOn, ['WorkloadBoundary']);
   assert.deepEqual({ ...rest, CloudFormationExecutionRole: execRole }, upstream.Resources);
   assert.deepEqual(body.Parameters, upstream.Parameters);
+});
+
+test('configured workload networks extend the home Region and target one OU in an additional Region', () => {
+  assert.equal(stacks.regionalWorkloadBaseline, undefined);
+  const secondHomeSubnet = { availabilityZoneId: 'use1-az2', cidr: '10.0.2.0/24' };
+  const regional = buildLandingZone(new App({ context }), {
+    ...landingZoneConfig,
+    homeNetwork: { ...ACCOUNT_NETWORK, subnets: [...ACCOUNT_NETWORK.subnets, secondHomeSubnet] },
+    regionalWorkloads: [{
+      team: 'team-a', environment: 'dev', region: 'us-west-2',
+      network: { cidr: '10.10.0.0/16', subnets: [
+        { availabilityZoneId: 'usw2-az1', cidr: '10.10.0.0/24' },
+        { availabilityZoneId: 'usw2-az2', cidr: '10.10.1.0/24' },
+      ] },
+    }],
+  });
+  const defaultNetwork = stacks.workloadBaseline.networkStackSets.get('team-a')!;
+  const expandedNetwork = regional.workloadBaseline.networkStackSets.get('team-a')!;
+  const homeResources = JSON.parse(expandedNetwork.templateBody!).Resources;
+  assert.deepEqual(homeResources.Subnet0, JSON.parse(defaultNetwork.templateBody!).Resources.Subnet0);
+  assert.equal(homeResources.Subnet1.Properties.AvailabilityZoneId, secondHomeSubnet.availabilityZoneId);
+  assert.ok(homeResources.EndpointsLaunchRole);
+  const devOu = regional.organization.ouIds.get('Workloads/team-a/dev');
+  const [stackSet] = Object.values(Template.fromStack(regional.regionalWorkloadBaseline!).findResources('AWS::CloudFormation::StackSet'));
+  assert.deepEqual(stackSet.Properties.StackInstancesGroup, [{
+    DeploymentTargets: { OrganizationalUnitIds: [regional.regionalWorkloadBaseline!.resolve(devOu)] }, Regions: ['us-west-2'],
+  }]);
+  const { Resources } = JSON.parse(stackSet.Properties.TemplateBody);
+  assert.equal(Resources.WorkloadBoundary, undefined);
+  assert.equal(Resources.EndpointsLaunchRole, undefined);
+  assert.equal(Resources.CloudFormationExecutionRole.Properties.PermissionsBoundary['Fn::If'][1]['Fn::Sub'].includes('InputPermissionsBoundary'), true);
+  assert.equal(Resources.Subnet0.Properties.AvailabilityZoneId, 'usw2-az1');
+  assert.equal(Resources.Subnet1.Properties.AvailabilityZoneId, 'usw2-az2');
+  assert.deepEqual(Resources.SubnetIdsParameter.Properties.Value, { 'Fn::Join': [',', [{ Ref: 'Subnet0' }, { Ref: 'Subnet1' }]] });
+  assert.deepEqual(Resources.Subnet0RouteTable.Properties.RouteTableId, Resources.S3Endpoint.Properties.RouteTableIds[0]);
+  assert.deepEqual(Resources.Subnet1RouteTable.Properties.RouteTableId, Resources.S3Endpoint.Properties.RouteTableIds[0]);
 });
 
 test('StackSet templates and SCPs fit their size limits', () => {
@@ -165,15 +201,17 @@ test('locked catalog product versions have snapshots without synthesis metadata'
 test('released product templates retain their original catalog URLs when moved into history', () => {
   const products = new Map(resources('serviceCatalog', 'AWS::ServiceCatalog::CloudFormationProduct')
     .map(product => [product.Properties.Name, product.Properties.ProvisioningArtifactParameters]));
-  for (const profile of ['governedMcp', 'userContextAgent', 'eventDrivenAgent', 'approvalAgent', 'containerPipeline'] as const) {
-    const previous = profile === 'containerPipeline' ? 'v1' : 'v2';
+  for (const profile of ['governedMcp', 'userContextAgent', 'eventDrivenAgent', 'approvalAgent', 'containerPipeline', 'vpcEndpoint'] as const) {
+    const previousVersions = profile === 'containerPipeline' || profile === 'vpcEndpoint' ? ['v1'] : ['v2', 'v3'];
     const stack = stacks.serviceCatalog.productStacks[profile];
-    const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY)
-      .find(file => file.endsWith(`.${stack.artifactId}.${previous}.product.template.json`))!;
-    const hash = createHash('sha256').update(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot))).digest('hex');
     const artifacts = products.get(CATALOG_PRODUCTS[profile].name);
-    const artifact = artifacts.find((candidate: { Name: string }) => candidate.Name === previous);
-    assert.match(JSON.stringify(artifact.Info.LoadTemplateFromURL), new RegExp(`/${hash}\\.json`), profile);
+    for (const previous of previousVersions) {
+      const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY)
+        .find(file => file.endsWith(`.${stack.artifactId}.${previous}.product.template.json`))!;
+      const hash = createHash('sha256').update(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot))).digest('hex');
+      const artifact = artifacts.find((candidate: { Name: string }) => candidate.Name === previous);
+      assert.match(JSON.stringify(artifact.Info.LoadTemplateFromURL), new RegExp(`/${hash}\\.json`), `${profile} ${previous}`);
+    }
   }
 });
 
@@ -260,4 +298,37 @@ test('AgentCore builds the declared Docker context even if the old pipeline vari
     if (legacy === undefined) delete process.env.LZ_AGENT_IMAGE_DIGEST;
     else process.env.LZ_AGENT_IMAGE_DIGEST = legacy;
   }
+});
+
+test('VPC endpoints and AgentCore use all platform subnets and the shared Runtime security group', () => {
+  const definition = CATALOG_PRODUCTS.vpcEndpoint;
+  const suffix = `.${stacks.serviceCatalog.productStacks.vpcEndpoint.artifactId}.${definition.version}.product.template.json`;
+  const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY).find(file => file.endsWith(suffix))!;
+  const productTemplate = Template.fromString(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot), 'utf8'));
+  productTemplate.hasResourceProperties('AWS::EC2::VPCEndpoint', {
+    SubnetIds: { 'Fn::Split': [',', { Ref: Match.stringLikeRegexp('SsmParameterValuelznetworksubnetids') }] },
+  });
+  const stack = new Stack(new App({ context }), 'RegionalWorkload', {
+    env: { account: '111111111111', region: 'us-west-2' },
+    synthesizer: new DefaultStackSynthesizer({ qualifier: CDK_QUALIFIER }),
+  });
+  new AgentRuntime(stack, 'Agent', {
+    runtimeName: 'regional_test',
+    container: { directory: join(__dirname, '..', 'e2e', 'fixtures', 'agentcore-container') },
+  });
+  new AgentCodeInterpreter(stack, 'Interpreter', { codeInterpreterName: 'regional_test' });
+  const workloadTemplate = Template.fromStack(stack);
+  const vpc = {
+    Subnets: { 'Fn::Split': [',', { Ref: Match.stringLikeRegexp('SsmParameterValuelznetworksubnetids') }] },
+    SecurityGroups: [{ Ref: Match.stringLikeRegexp('SsmParameterValuelznetworkruntimesecuritygroupid') }],
+  };
+  workloadTemplate.hasResourceProperties('AWS::BedrockAgentCore::Runtime', {
+    NetworkConfiguration: { NetworkMode: 'VPC', NetworkModeConfig: vpc },
+  });
+  workloadTemplate.hasResourceProperties('AWS::BedrockAgentCore::CodeInterpreterCustom', {
+    NetworkConfiguration: { NetworkMode: 'VPC', VpcConfig: vpc },
+  });
+  workloadTemplate.resourceCountIs('AWS::EC2::SecurityGroup', 0);
+  const parameters: Record<string, { Default?: string }> = workloadTemplate.toJSON().Parameters;
+  assert(!Object.values(parameters).some(parameter => parameter.Default === '/lz/network/vpc-id'));
 });

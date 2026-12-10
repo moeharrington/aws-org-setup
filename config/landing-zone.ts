@@ -34,9 +34,23 @@ export interface LoggingConfig {
   readonly objectLockDays: number;
 }
 
+export interface AccountNetworkConfig {
+  readonly cidr: string;
+  readonly subnets: readonly { readonly availabilityZoneId: string; readonly cidr: string }[];
+}
+
+export interface RegionalWorkloadConfig {
+  readonly team: string;
+  readonly environment: Exclude<EnvironmentName, 'tooling'>;
+  readonly region: string;
+  readonly network: AccountNetworkConfig;
+}
+
 export interface LandingZoneConfig {
   readonly managementAccountId: string;
   readonly homeRegion: string;
+  readonly homeNetwork?: AccountNetworkConfig;
+  readonly regionalWorkloads?: readonly RegionalWorkloadConfig[];
   readonly alertEmail: string;
   /** `{name}` is replaced by the account name; each AWS account needs a unique root email. */
   readonly memberAccountEmailTemplate: string;
@@ -111,10 +125,10 @@ export const NETWORK_GUARDRAILS_SCP_NAME = 'lz-network-guardrails';
  * The one VPC in every team account, created by the platform: isolated subnets, no internet or NAT gateway. Agent
  * Runtimes in VPC mode support only some AZ IDs (use1-az1, -az2, -az4, -az6).
  */
-export const ACCOUNT_NETWORK = {
+export const ACCOUNT_NETWORK: AccountNetworkConfig = {
   cidr: '10.0.0.0/16',
   subnets: [{ availabilityZoneId: 'use1-az1', cidr: '10.0.0.0/24' }],
-} as const;
+};
 /** Launch role of the lz-vpc-endpoint product, in every team account; the only non-platform role that may manage endpoints. */
 export const ENDPOINTS_LAUNCH_ROLE_NAME = 'lz-catalog-endpoints-launch';
 export const ACCOUNT_SERVICES_PORTFOLIO_NAME = 'lz-account-services';

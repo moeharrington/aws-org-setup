@@ -532,6 +532,35 @@ promotion evidence above still applies.
   The approved management deployment activated v3 for all four starter products. Service Catalog readback confirmed
   the original v1 and v2 provisioning artifact IDs and their active states for each product.
 
+## Regional workload pilot (2026-12-10)
+
+- The organization had five accounts and an applied Organizations account quota of ten at the time of this check.
+  The original account quota drove the sandbox's decision to place log archive and security tooling in management.
+- In `team-a-dev` in Virginia (`us-east-1`), deployed a temporary CDK fixture into the existing isolated subnet in
+  `use1-az1`. A Lambda listed objects through the S3 gateway endpoint from that subnet, which had no default route.
+  The AgentCore Runtime reported `READY` with the shared platform security group. Gateway invocation returned
+  `{"region":"us-east-1"}` and direct Runtime invocation returned `AccessDeniedException`. Cleanup removed the
+  temporary workload stack, generated Runtime log group and the fixture's CDK asset versions.
+- In Oregon (`us-west-2`), the management StackSet created a regional CDK bootstrap and private VPC for `team-a-dev`.
+  Direct CDK deployment published the ZIP asset to the Oregon bootstrap bucket. A Lambda in each of `usw2-az1` and
+  `usw2-az2` listed objects through the S3 gateway endpoint. The route tables contained local VPC routes and the S3
+  gateway route. The Runtime reported `READY` with both subnets and the shared regional security group. The Gateway returned
+  `{"region":"us-west-2"}` and direct Runtime invocation returned `AccessDeniedException`.
+- Oregon cleanup verified removal of the workload stack, generated Runtime log, regional StackSet and management
+  parent stack, VPC, bootstrap roles and parameters, S3 asset bucket and ECR repository. The pilot's staged
+  CloudFormation template version was removed from the management bootstrap bucket.
+- The live pilot covered independent Dev deployments and private connectivity. The same synthesized configuration
+  also applies the full subnet list to Code Interpreter and the v2 VPC endpoint catalog template. Validation of data
+  replication, failover, and delivery pipeline changes is separate from this pilot.
+- Published `@lz/agentcore-constructs@0.4.3` to CodeArtifact and pinned it in all four v3 seed ZIPs. Each archive
+  installed the published package, passed type checking and synthesized in strict mode for Oregon. The three starter
+  templates with a Runtime use a CloudFormation expression for the complete regional subnet list. The earlier `0.4.2` package
+  produced an unused VPC parameter warning during strict synthesis. The `0.4.3` fix removes that parameter from
+  the default AgentCore templates, and the release uses the corrected package.
+- The approved Service Catalog update activated v4 for all four starter products and v2 for `lz-vpc-endpoint`.
+  The tooling Deployer could see the starter versions, and the Dev Deployer could see the endpoint version. Readback
+  confirmed all 13 earlier artifact IDs and active states, and the four deployed seed ZIPs matched their manifest checksums.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

@@ -18,6 +18,7 @@ import {
   platformParameterName,
   toolingBaselineStackSetName,
   workloadBaselineStackSetName,
+  type AccountNetworkConfig,
   type LandingZoneConfig,
 } from '../config/landing-zone';
 
@@ -432,12 +433,15 @@ export function toolingBaselineTemplate(config: LandingZoneConfig): Record<strin
  * Every team account: the one VPC (isolated subnets, free S3 gateway endpoint, no internet or NAT gateway), its IDs as
  * platform parameters, and the launch role of the lz-vpc-endpoints catalog product.
  */
-export function networkBaselineTemplate(): Record<string, any> {
+export function networkBaselineTemplate(network: AccountNetworkConfig = ACCOUNT_NETWORK, includeEndpointLaunchRole = true): Record<string, any> {
+  if (network.subnets.length === 0 || new Set(network.subnets.map(subnet => subnet.availabilityZoneId)).size !== network.subnets.length) {
+    throw new Error('Account networks require at least one subnet and one subnet per Availability Zone');
+  }
   const resources: Record<string, any> = {
     Vpc: {
       Type: 'AWS::EC2::VPC',
       Properties: {
-        CidrBlock: ACCOUNT_NETWORK.cidr,
+        CidrBlock: network.cidr,
         EnableDnsHostnames: true,
         EnableDnsSupport: true,
         Tags: [{ Key: 'Name', Value: 'lz-vpc' }],
@@ -454,7 +458,7 @@ export function networkBaselineTemplate(): Record<string, any> {
       },
     },
   };
-  const subnetIds = ACCOUNT_NETWORK.subnets.map(({ availabilityZoneId, cidr }, i) => {
+  const subnetIds = network.subnets.map(({ availabilityZoneId, cidr }, i) => {
     resources[`Subnet${i}`] = {
       Type: 'AWS::EC2::Subnet',
       Properties: {
@@ -547,11 +551,56 @@ export function networkBaselineTemplate(): Record<string, any> {
       ],
     },
   };
+  if (!includeEndpointLaunchRole) delete resources.EndpointsLaunchRole;
   return {
     AWSTemplateFormatVersion: '2010-09-09',
-    Description: `Landing zone network: the account VPC, ${PLATFORM_PARAMETER_PREFIX}/network/* parameters and ${ENDPOINTS_LAUNCH_ROLE_NAME}`,
+    Description: includeEndpointLaunchRole
+      ? `Landing zone network: the account VPC, ${PLATFORM_PARAMETER_PREFIX}/network/* parameters and ${ENDPOINTS_LAUNCH_ROLE_NAME}`
+      : `Landing zone network: the account VPC and ${PLATFORM_PARAMETER_PREFIX}/network/* parameters`,
     Resources: resources,
   };
+}
+
+/** Extra Regions reuse the account's IAM boundary and get their own bootstrap assets and private network. */
+export function regionalWorkloadTemplate(network: AccountNetworkConfig): Record<string, any> {
+  const bootstrap = workloadBaselineTemplate();
+  delete bootstrap.Resources.WorkloadBoundary;
+  delete bootstrap.Resources.CloudFormationExecutionRole.DependsOn;
+  return {
+    ...bootstrap,
+    Description: `Landing zone: regional CDK bootstrap and account VPC using ${WORKLOAD_BOUNDARY_NAME}`,
+    Resources: { ...bootstrap.Resources, ...networkBaselineTemplate(network, false).Resources },
+  };
+}
+
+/** Each opt-in Regional baseline is independently removable from the home Region and targets one environment OU. */
+export class RegionalWorkloadBaselineStack extends Stack {
+  constructor(scope: Construct, id: string, props: WorkloadBaselineStackProps) {
+    super(scope, id, props);
+    const { config, ouIds, accountIds } = props;
+    const targets = new Set<string>();
+    for (const { team, environment, region, network } of config.regionalWorkloads ?? []) {
+      const target = `${team}-${environment}-${region}`;
+      const targetOu = ouIds.get(`Workloads/${team}/${environment}`);
+      const toolingAccount = accountIds.get(`${team}-tooling`);
+      if (!targetOu || !toolingAccount || region === config.homeRegion || targets.has(target)) {
+        throw new Error(`Invalid regional workload target ${target}`);
+      }
+      targets.add(target);
+      // L1: CDK has no StackSet L2.
+      new CfnStackSet(this, `Regional-${target}`, {
+        stackSetName: `lz-regional-${target}`,
+        permissionModel: 'SERVICE_MANAGED',
+        autoDeployment: { enabled: true, retainStacksOnAccountRemoval: false },
+        capabilities: ['CAPABILITY_NAMED_IAM'],
+        parameters: Object.entries(workloadBaselineParameters(toolingAccount)).map(
+          ([parameterKey, parameterValue]) => ({ parameterKey, parameterValue }),
+        ),
+        stackInstancesGroup: [{ deploymentTargets: { organizationalUnitIds: [targetOu] }, regions: [region] }],
+        templateBody: JSON.stringify(regionalWorkloadTemplate(network)),
+      });
+    }
+  }
 }
 
 /**
@@ -570,7 +619,7 @@ export class WorkloadBaselineStack extends Stack {
     const { config, ouIds, accountIds } = props;
     const templateBody = JSON.stringify(workloadBaselineTemplate());
     const toolingTemplateBody = JSON.stringify(toolingBaselineTemplate(config));
-    const networkTemplateBody = JSON.stringify(networkBaselineTemplate());
+    const networkTemplateBody = JSON.stringify(networkBaselineTemplate(config.homeNetwork));
     const operationPreferences = {
       concurrencyMode: 'SOFT_FAILURE_TOLERANCE',
       maxConcurrentPercentage: 100,

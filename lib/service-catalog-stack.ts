@@ -58,40 +58,40 @@ export const CATALOG_PRODUCTS = {
   },
   governedMcp: {
     name: 'lz-governed-mcp',
-    version: 'v3',
-    previousVersions: ['v1', 'v2'],
+    version: 'v4',
+    previousVersions: ['v1', 'v2', 'v3'],
     description:
       'AgentCore P1 starter (Governed MCP service): seeds a retained repository consuming @lz/agentcore-constructs from ' +
       'CodeArtifact and wires a validated Dev/Stg/Prd pipeline.',
   },
   userContextAgent: {
     name: 'lz-user-context-agent',
-    version: 'v3',
-    previousVersions: ['v1', 'v2'],
+    version: 'v4',
+    previousVersions: ['v1', 'v2', 'v3'],
     description:
       'AgentCore P2 starter (Interactive user-context agent): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   eventDrivenAgent: {
     name: 'lz-event-driven-agent',
-    version: 'v3',
-    previousVersions: ['v1', 'v2'],
+    version: 'v4',
+    previousVersions: ['v1', 'v2', 'v3'],
     description:
       'AgentCore P3 starter (Event-driven agent with DLQ & idempotency): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   approvalAgent: {
     name: 'lz-approval-agent',
-    version: 'v3',
-    previousVersions: ['v1', 'v2'],
+    version: 'v4',
+    previousVersions: ['v1', 'v2', 'v3'],
     description:
       'AgentCore P4 starter (Human-approval workflow): seeds a retained repository with separated proposal, Cognito approver ' +
       'decision, and single-use ACID executor on @lz/agentcore-constructs, plus a ZIP-packaging Dev/Stg/Prd pipeline.',
   },
   vpcEndpoint: {
     name: 'lz-vpc-endpoint',
-    version: 'v1',
-    previousVersions: [],
+    version: 'v2',
+    previousVersions: ['v1'],
     description:
       'Single configurable interface VPC endpoint in the account VPC (Service parameter, ~$7.20/month per AZ). ' +
       'Provision one per required service; terminating removes the endpoint.',
@@ -236,7 +236,8 @@ export class ServiceCatalogStack extends Stack {
       const previousVersions = definition.previousVersions.map((version) => {
         const previous = history.versionFromSnapshot(version);
         const wasCurrentVersion =
-          (productStack instanceof AgentCoreStarterProduct && version === 'v2') || (key === 'containerPipeline' && version === 'v1');
+          (productStack instanceof AgentCoreStarterProduct && ['v2', 'v3'].includes(version)) ||
+          ((key === 'containerPipeline' || key === 'vpcEndpoint') && version === 'v1');
         if (!wasCurrentVersion) return previous;
 
         // Service Catalog matches versions by name and URL. ProductStack published these versions under the raw

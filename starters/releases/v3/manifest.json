@@ -1,0 +1,26 @@
+{
+  "version": "v3",
+  "library": {
+    "package": "@lz/agentcore-constructs",
+    "version": "0.4.3",
+    "registry": "https://lz-537184156408.d.codeartifact.us-east-1.amazonaws.com/npm/packages/"
+  },
+  "starters": {
+    "governed-mcp": {
+      "zip": "governed-mcp.zip",
+      "sha256": "3e9512d9fe753116d7e0a9a27c4da20b4f9210c27b754e6c947f73006d2c69ca"
+    },
+    "user-context-agent": {
+      "zip": "user-context-agent.zip",
+      "sha256": "77fdd0f9a42e7e61319da0e1ea17a6139a4ac5682f3881056384b161cd89e308"
+    },
+    "event-driven-agent": {
+      "zip": "event-driven-agent.zip",
+      "sha256": "914f12b39b08866830afdbf4d74c1a583e460280a47490f636dc7069c909b09a"
+    },
+    "approval-agent": {
+      "zip": "approval-agent.zip",
+      "sha256": "78c474b20dab95e5e6159ead399bc1d6751356fd39f7613814bde0ed14e1c4c9"
+    }
+  }
+}
