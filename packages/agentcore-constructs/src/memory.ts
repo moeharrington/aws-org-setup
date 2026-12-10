@@ -2,9 +2,9 @@ import { Duration } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import type * as iam from 'aws-cdk-lib/aws-iam';
 import type * as kms from 'aws-cdk-lib/aws-kms';
-import { Construct } from 'constructs';
+import type { Construct } from 'constructs';
 
-export interface AgentMemoryProps {
+export interface AgentCoreMemoryBaselineProps {
   readonly memoryName: string;
   readonly description?: string;
   /**
@@ -27,43 +27,33 @@ export const memoryActorId = (authenticatedSub: string): string => {
  * Bounded AgentCore Memory resource (AC-04, AC-10): defaults to 7-day event expiry and grants only data-plane
  * read/write/delete permissions (never control-plane admin). Callers must bind `actorId` from authenticated identity.
  */
-export class AgentMemory extends Construct {
-  readonly memory: agentcore.Memory;
+export class AgentCoreMemoryBaseline extends agentcore.Memory {
   private readonly hasLongTermStrategies: boolean;
 
-  constructor(scope: Construct, id: string, props: AgentMemoryProps) {
-    super(scope, id);
+  constructor(scope: Construct, id: string, props: AgentCoreMemoryBaselineProps) {
     const expirationDuration = props.expirationDuration ?? Duration.days(7);
     const days = expirationDuration.toDays();
     if (days < 7 || days > 365) {
-      throw new Error(`${this.node.path}: Memory expirationDuration must be between 7 and 365 days (got ${days})`);
+      throw new Error(`${scope.node.path}/${id}: Memory expirationDuration must be between 7 and 365 days (got ${days})`);
     }
-    this.hasLongTermStrategies = (props.memoryStrategies?.length ?? 0) > 0;
-    this.memory = new agentcore.Memory(this, 'Memory', {
+    super(scope, id, {
       memoryName: props.memoryName.replace(/-/g, '_'),
       description: props.description,
       expirationDuration,
       memoryStrategies: props.memoryStrategies,
       kmsKey: props.kmsKey,
     });
-  }
-
-  get id(): string {
-    return this.memory.memoryId;
-  }
-
-  get arn(): string {
-    return this.memory.memoryArn;
+    this.hasLongTermStrategies = (props.memoryStrategies?.length ?? 0) > 0;
   }
 
   /** Grants scoped event/record read, write, and delete access on this Memory without control-plane administration. */
   grantSessionAccess(grantee: iam.IGrantable): void {
-    this.memory.grantWrite(grantee);
-    this.memory.grantReadShortTermMemory(grantee);
-    this.memory.grantDeleteShortTermMemory(grantee);
+    this.grantWrite(grantee);
+    this.grantReadShortTermMemory(grantee);
+    this.grantDeleteShortTermMemory(grantee);
     if (this.hasLongTermStrategies) {
-      this.memory.grantReadLongTermMemory(grantee);
-      this.memory.grantDeleteLongTermMemory(grantee);
+      this.grantReadLongTermMemory(grantee);
+      this.grantDeleteLongTermMemory(grantee);
     }
   }
 }

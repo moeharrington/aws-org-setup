@@ -561,6 +561,34 @@ promotion evidence above still applies.
   The tooling Deployer could see the starter versions, and the Dev Deployer could see the endpoint version. Readback
   confirmed all 13 earlier artifact IDs and active states, and the four deployed seed ZIPs matched their manifest checksums.
 
+## Native CDK baselines and starter placement (2026-12-10)
+
+- Published `@lz/agentcore-constructs@0.5.0`. Runtime, Gateway, Code Interpreter, Memory, Evaluator, and the OAuth2
+  provider baseline inherit their native CDK L2s. Registry uses the typed `CfnRegistry` base. `AgentCoreIdentityBinding`
+  pairs the provider with a native workload identity. Unit tests check each resource baseline's inheritance.
+- Built four v4 seed archives pinned to `0.5.0`. Each passed a fresh install, type checking, and strict synthesis.
+  The v5 catalog templates pass `AvailabilityMode` through Package and the deploy stages for the three Runtime
+  starters, with Single-AZ as the default. The starter repos' existing CodeCommit branches matched the original seeds.
+- The workload inventory found the four starters in Virginia Dev. Both Cognito pools and the event DLQ were empty.
+  An encrypted, checksum-verified backup captured two approval ledger rows and 14 event status rows before teardown.
+  The recreated Governed MCP Gateway served a permitted inventory call and direct tool invocation was denied.
+- The approved Service Catalog update activated v5 for the four starters and preserved all 16 earlier artifact IDs
+  and active states. All four existing provisioned products moved to v5. Live readback confirmed the four ZIP checksums
+  and `single-az` in the 12 CodeBuild projects for Runtime pattern packaging and deployment.
+- Recreated the four Virginia Dev stacks and read back all three Runtimes in the account's isolated subnet with the
+  shared Runtime security group. Restored the 16 saved rows and verified their contents. The Oregon Dev probe read
+  back `usw2-az1` and `usw2-az2` on its Runtime. The authorized Gateway call returned the Oregon response, and direct
+  Runtime invocation returned `AccessDeniedException`.
+- All 17 end-to-end checks for the four Virginia starters passed. Parallel MCP session initialization timed out in the
+  Approval race test. Establishing the sessions first allowed five concurrent executor calls to verify one execution
+  and reject the other four calls and a replay.
+- Verified removal of the temporary Oregon workload and its generated Runtime log, VPC, regional CDK bootstrap,
+  staging bucket, ECR repository, and management StackSet.
+- All four CodeCommit updates passed Package and Dev. The verified commits were `64f7d46` (Approval),
+  `d0c1848` (Event-Driven), `165a4a4` (Governed MCP), and `5ccf40e` (User Context). The three Runtime
+  executions stopped at the Stg approval gate. The Governed MCP execution is awaiting its Stg approval.
+  Readback verified the 16 restored rows after the pipeline updates, and the temporary backup version was removed.
+
 ## Lessons for Phase 1
 
 - Don't pre-create the Runtime log group; the service creates `/aws/bedrock-agentcore/runtimes/<id>-DEFAULT` at create time.

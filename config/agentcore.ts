@@ -20,7 +20,7 @@ export interface AgentCoreConfig {
 export const APPROVED_BEDROCK_MODELS = ['us.amazon.nova-lite-v1:0'] as const;
 
 /** Versioned seed directory shared by the starter builder and catalog product templates. */
-export const AGENTCORE_STARTER_RELEASE = 'v3';
+export const AGENTCORE_STARTER_RELEASE = 'v4';
 
 export const agentCoreConfig: AgentCoreConfig = {
   teams: [{ name: 'team-a', environments: ['dev', 'stg', 'prd'] }],

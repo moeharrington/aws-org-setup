@@ -37,6 +37,12 @@ export class AgentCoreStarterProduct extends PlatformProductStack {
       default: 'main',
       allowedPattern: BRANCH_NAME_PATTERN,
     }).valueAsString;
+    const availabilityMode = props.pattern === 'governed-mcp' ? undefined : new CfnParameter(this, 'AvailabilityMode', {
+      type: 'String',
+      default: 'single-az',
+      allowedValues: ['single-az', 'multi-az'],
+      description: 'Runtime subnet placement. Multi-AZ requires two supported isolated subnets in the deployment Region.',
+    }).valueAsString;
 
     const seed = new Asset(this, 'Seed', { path: join(STARTER_RELEASE_DIR, `${props.pattern}.zip`) });
 
@@ -56,6 +62,7 @@ export class AgentCoreStarterProduct extends PlatformProductStack {
     addDeliveryPipeline(this, {
       repositoryName,
       branchName,
+      availabilityMode,
       packageBuildSpec: AGENTCORE_ZIP_PACKAGE_BUILDSPEC,
       dependsOn: [cfnRepository],
     });

@@ -1,5 +1,5 @@
 export * from './a2a';
-export { accountIsolatedSubnetIds, accountRuntimeSecurityGroup, accountVpc } from './account-vpc';
+export { accountIsolatedSubnetIds, accountRuntimeSecurityGroup, accountVpc, parseAgentCoreAvailabilityMode, type AgentCoreAvailabilityMode } from './account-vpc';
 export * from './code-interpreter';
 export * from './evaluation';
 export * from './gateway';

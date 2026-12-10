@@ -2,7 +2,7 @@ import { App, CfnOutput, DefaultStackSynthesizer, Stack } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import { ManagedPolicy, PermissionsBoundary } from 'aws-cdk-lib/aws-iam';
 import { APPROVED_BEDROCK_MODELS } from '../../../config/agentcore';
-import { AgentEvaluator, AgentGateway, AgentInventoryRegistry } from '../../../packages/agentcore-constructs/src';
+import { AgentCoreEvaluatorBaseline, AgentCoreGatewayBaseline, AgentCoreRegistryBaseline } from '../../../packages/agentcore-constructs/src';
 
 const account = process.env.LZ_TARGET_ACCOUNT;
 const region = process.env.LZ_REGION;
@@ -16,18 +16,18 @@ const fixture = (name: string) => {
 };
 
 const registryStack = fixture('agentcore-e2e-registry');
-const registry = new AgentInventoryRegistry(registryStack, 'Registry', {
+const registry = new AgentCoreRegistryBaseline(registryStack, 'Registry', {
   registryName: 'agentcore-e2e-registry',
   autoDetectionScope: 'ACCOUNT',
   autoDetectionEnabled: process.env.LZ_REGISTRY_AUTODETECTION === 'account',
 });
-new CfnOutput(registryStack, 'RegistryId', { value: registry.id });
+new CfnOutput(registryStack, 'RegistryId', { value: registry.attrRegistryId });
 
 if (process.env.LZ_ORG_REGISTRY_PROBE) {
   const name = 'agentcore-e2e-org-discovery';
   const stack = fixture(name);
-  const gateway = new AgentGateway(stack, 'Probe', { gatewayName: name, protocol: 'mcp' });
-  new CfnOutput(stack, 'GatewayArn', { value: gateway.arn });
+  const gateway = new AgentCoreGatewayBaseline(stack, 'Probe', { gatewayName: name, protocol: 'mcp' });
+  new CfnOutput(stack, 'GatewayArn', { value: gateway.gatewayArn });
 }
 
 const runtimeArn = process.env.LZ_EVALUATION_RUNTIME_ARN;
@@ -41,7 +41,7 @@ if (runtimeArn && runtimeRoleArn) {
     agentRuntimeName: runtimeId.slice(0, runtimeId.lastIndexOf('-')),
     roleArn: runtimeRoleArn,
   });
-  const judge = new AgentEvaluator(stack, 'Judge', {
+  const judge = new AgentCoreEvaluatorBaseline(stack, 'Judge', {
     evaluatorName: 'e2e_approval_agent_judge',
     evaluatorConfig: agentcore.EvaluatorConfig.llmAsAJudge({
       instructions: 'Rate whether the agent response is relevant to the user request. Trace: {context}',
@@ -57,6 +57,6 @@ if (runtimeArn && runtimeRoleArn) {
     samplingPercentage: 0.01,
     executionStatus: agentcore.ExecutionStatus.DISABLED,
   });
-  new CfnOutput(stack, 'EvaluatorId', { value: judge.id });
+  new CfnOutput(stack, 'EvaluatorId', { value: judge.evaluatorId });
   new CfnOutput(stack, 'OnlineEvaluationId', { value: config.onlineEvaluationConfigId });
 }

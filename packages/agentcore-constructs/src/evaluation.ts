@@ -1,8 +1,8 @@
 import * as agentregistry from 'aws-cdk-lib/aws-agentregistry';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
-import { Construct } from 'constructs';
+import type { Construct } from 'constructs';
 
-export interface AgentEvaluatorProps {
+export interface AgentCoreEvaluatorBaselineProps {
   readonly evaluatorName: string;
   readonly description?: string;
   /** @default EvaluationLevel.TRACE */
@@ -14,25 +14,15 @@ export interface AgentEvaluatorProps {
  * Custom AgentCore Evaluator (LLM-as-a-Judge on approved Bedrock models or Lambda code-based) for quality/regression
  * monitoring. Evaluations are observational telemetry, never an invocation authorization boundary.
  */
-export class AgentEvaluator extends Construct {
-  readonly evaluator: agentcore.Evaluator;
+export class AgentCoreEvaluatorBaseline extends agentcore.Evaluator {
 
-  constructor(scope: Construct, id: string, props: AgentEvaluatorProps) {
-    super(scope, id);
-    this.evaluator = new agentcore.Evaluator(this, 'Evaluator', {
+  constructor(scope: Construct, id: string, props: AgentCoreEvaluatorBaselineProps) {
+    super(scope, id, {
       evaluatorName: props.evaluatorName.replace(/-/g, '_'),
       description: props.description,
       level: props.level ?? agentcore.EvaluationLevel.TRACE,
       evaluatorConfig: props.evaluatorConfig,
     });
-  }
-
-  get id(): string {
-    return this.evaluator.evaluatorId;
-  }
-
-  get arn(): string {
-    return this.evaluator.evaluatorArn;
   }
 
   /** Attaches sampled online evaluation to the Runtime's default endpoint. */
@@ -48,8 +38,8 @@ export class AgentEvaluator extends Construct {
     } = {},
   ): agentcore.OnlineEvaluationConfig {
     return new agentcore.OnlineEvaluationConfig(this, id, {
-      onlineEvaluationConfigName: (options.evaluationName ?? `${this.evaluator.evaluatorName}_online`).replace(/-/g, '_'),
-      evaluators: [agentcore.EvaluatorSelector.custom(this.evaluator), ...(options.extraEvaluators ?? [])],
+      onlineEvaluationConfigName: (options.evaluationName ?? `${this.evaluatorName}_online`).replace(/-/g, '_'),
+      evaluators: [agentcore.EvaluatorSelector.custom(this), ...(options.extraEvaluators ?? [])],
       dataSource: agentcore.DataSourceConfig.fromAgentRuntimeEndpoint(runtime),
       samplingPercentage: options.samplingPercentage ?? 5,
       executionRole: options.executionRole,
@@ -58,7 +48,7 @@ export class AgentEvaluator extends Construct {
   }
 }
 
-export interface AgentInventoryRegistryProps {
+export interface AgentCoreRegistryBaselineProps {
   readonly registryName: string;
   readonly description?: string;
   /**
@@ -74,13 +64,11 @@ export interface AgentInventoryRegistryProps {
  * IAM-authorized AWS Agent Registry (`AWS::AgentRegistry::Registry`) for discovering Runtimes, Gateways, and MCP
  * records. Inventory discovery is informational and never grants runtime invocation permissions.
  */
-export class AgentInventoryRegistry extends Construct {
-  readonly registry: agentregistry.CfnRegistry;
+export class AgentCoreRegistryBaseline extends agentregistry.CfnRegistry {
 
-  constructor(scope: Construct, id: string, props: AgentInventoryRegistryProps) {
-    super(scope, id);
+  constructor(scope: Construct, id: string, props: AgentCoreRegistryBaselineProps) {
     // L1: aws-cdk-lib/aws-agentregistry has only Cfn* constructs in 2.276.0.
-    this.registry = new agentregistry.CfnRegistry(this, 'Registry', {
+    super(scope, id, {
       name: props.registryName,
       description: props.description,
       authorizerType: 'AWS_IAM',
@@ -88,13 +76,5 @@ export class AgentInventoryRegistry extends Construct {
         ? { autoDetectionScope: props.autoDetectionScope, autoDetectionEnabled: props.autoDetectionEnabled ?? true }
         : {}),
     });
-  }
-
-  get id(): string {
-    return this.registry.attrRegistryId;
-  }
-
-  get arn(): string {
-    return this.registry.attrRegistryArn;
   }
 }

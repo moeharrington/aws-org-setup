@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { App, DefaultStackSynthesizer, Stack } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
+import * as registry from 'aws-cdk-lib/aws-agentregistry';
+import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import { parse as parseYaml } from 'yaml';
 import { agentCoreConfig } from '../../config/agentcore';
 import { ACCOUNT_NETWORK, CDK_QUALIFIER, accountAssignments, landingZoneConfig } from '../../config/landing-zone';
@@ -23,7 +25,15 @@ import { buildLandingZone } from '../../lib/landing-zone';
 import { CATALOG_PRODUCTS, PRODUCT_SNAPSHOT_DIRECTORY } from '../../lib/service-catalog-stack';
 import { CICD_ONLY_PERMISSION_SETS } from '../../lib/service-control-policies-stack';
 import { CDK_BOOTSTRAP_TEMPLATE_PATH } from '../../lib/workload-baseline-stack';
-import { AgentCodeInterpreter, AgentRuntime } from '../../packages/agentcore-constructs/src';
+import {
+  AgentCoreCodeInterpreterBaseline,
+  AgentCoreEvaluatorBaseline,
+  AgentCoreGatewayBaseline,
+  AgentCoreMemoryBaseline,
+  AgentCoreOAuth2CredentialProviderBaseline,
+  AgentCoreRegistryBaseline,
+  AgentCoreRuntimeBaseline,
+} from '../../packages/agentcore-constructs/src';
 
 // Same feature flags and bootstrap qualifier as `cdk synth`.
 const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
@@ -202,7 +212,7 @@ test('released product templates retain their original catalog URLs when moved i
   const products = new Map(resources('serviceCatalog', 'AWS::ServiceCatalog::CloudFormationProduct')
     .map(product => [product.Properties.Name, product.Properties.ProvisioningArtifactParameters]));
   for (const profile of ['governedMcp', 'userContextAgent', 'eventDrivenAgent', 'approvalAgent', 'containerPipeline', 'vpcEndpoint'] as const) {
-    const previousVersions = profile === 'containerPipeline' || profile === 'vpcEndpoint' ? ['v1'] : ['v2', 'v3'];
+    const previousVersions = profile === 'containerPipeline' || profile === 'vpcEndpoint' ? ['v1'] : ['v2', 'v3', 'v4'];
     const stack = stacks.serviceCatalog.productStacks[profile];
     const artifacts = products.get(CATALOG_PRODUCTS[profile].name);
     for (const previous of previousVersions) {
@@ -211,6 +221,37 @@ test('released product templates retain their original catalog URLs when moved i
       const hash = createHash('sha256').update(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot))).digest('hex');
       const artifact = artifacts.find((candidate: { Name: string }) => candidate.Name === previous);
       assert.match(JSON.stringify(artifact.Info.LoadTemplateFromURL), new RegExp(`/${hash}\\.json`), `${profile} ${previous}`);
+    }
+  }
+});
+
+test('AgentCore resource baselines extend their native CDK constructs', () => {
+  assert(AgentCoreRuntimeBaseline.prototype instanceof agentcore.Runtime);
+  assert(AgentCoreGatewayBaseline.prototype instanceof agentcore.Gateway);
+  assert(AgentCoreCodeInterpreterBaseline.prototype instanceof agentcore.CodeInterpreterCustom);
+  assert(AgentCoreMemoryBaseline.prototype instanceof agentcore.Memory);
+  assert(AgentCoreEvaluatorBaseline.prototype instanceof agentcore.Evaluator);
+  assert(AgentCoreOAuth2CredentialProviderBaseline.prototype instanceof agentcore.OAuth2CredentialProvider);
+  assert(AgentCoreRegistryBaseline.prototype instanceof registry.CfnRegistry);
+});
+
+test('Runtime starter catalog availability is carried through packaging and deployment', () => {
+  for (const key of ['governedMcp', 'userContextAgent', 'eventDrivenAgent', 'approvalAgent'] as const) {
+    const stack = stacks.serviceCatalog.productStacks[key];
+    const suffix = `.${stack.artifactId}.${CATALOG_PRODUCTS[key].version}.product.template.json`;
+    const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY).find(file => file.endsWith(suffix))!;
+    const template = Template.fromString(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot), 'utf8'));
+    if (key === 'governedMcp') {
+      assert.equal(template.toJSON().Parameters.AvailabilityMode, undefined);
+      continue;
+    }
+    template.hasParameter('AvailabilityMode', { Default: 'single-az', AllowedValues: ['single-az', 'multi-az'] });
+    const projects = template.findResources('AWS::CodeBuild::Project');
+    for (const project of ['PackageProject', 'DeployDevProject', 'DeployStgProject', 'DeployPrdProject']) {
+      assert(projects[project].Properties.Environment.EnvironmentVariables.some(
+        (variable: { Name: string; Value: { Ref?: string } }) =>
+          variable.Name === 'LZ_AVAILABILITY_MODE' && variable.Value.Ref === 'AvailabilityMode',
+      ), `${key} ${project}`);
     }
   }
 });
@@ -287,7 +328,7 @@ test('AgentCore builds the declared Docker context even if the old pipeline vari
       env: { account: '111111111111', region: 'us-east-1' },
       synthesizer: new DefaultStackSynthesizer({ qualifier: CDK_QUALIFIER }),
     });
-    new AgentRuntime(stack, 'Agent', {
+    new AgentCoreRuntimeBaseline(stack, 'Agent', {
       runtimeName: 'container_context',
       container: { directory: join(__dirname, '..', 'e2e', 'fixtures', 'agentcore-container') },
     });
@@ -300,7 +341,7 @@ test('AgentCore builds the declared Docker context even if the old pipeline vari
   }
 });
 
-test('VPC endpoints and AgentCore use all platform subnets and the shared Runtime security group', () => {
+test('VPC endpoints and AgentCore select platform subnets for each availability mode', () => {
   const definition = CATALOG_PRODUCTS.vpcEndpoint;
   const suffix = `.${stacks.serviceCatalog.productStacks.vpcEndpoint.artifactId}.${definition.version}.product.template.json`;
   const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY).find(file => file.endsWith(suffix))!;
@@ -308,27 +349,33 @@ test('VPC endpoints and AgentCore use all platform subnets and the shared Runtim
   productTemplate.hasResourceProperties('AWS::EC2::VPCEndpoint', {
     SubnetIds: { 'Fn::Split': [',', { Ref: Match.stringLikeRegexp('SsmParameterValuelznetworksubnetids') }] },
   });
-  const stack = new Stack(new App({ context }), 'RegionalWorkload', {
-    env: { account: '111111111111', region: 'us-west-2' },
-    synthesizer: new DefaultStackSynthesizer({ qualifier: CDK_QUALIFIER }),
-  });
-  new AgentRuntime(stack, 'Agent', {
-    runtimeName: 'regional_test',
-    container: { directory: join(__dirname, '..', 'e2e', 'fixtures', 'agentcore-container') },
-  });
-  new AgentCodeInterpreter(stack, 'Interpreter', { codeInterpreterName: 'regional_test' });
-  const workloadTemplate = Template.fromStack(stack);
-  const vpc = {
-    Subnets: { 'Fn::Split': [',', { Ref: Match.stringLikeRegexp('SsmParameterValuelznetworksubnetids') }] },
-    SecurityGroups: [{ Ref: Match.stringLikeRegexp('SsmParameterValuelznetworkruntimesecuritygroupid') }],
-  };
-  workloadTemplate.hasResourceProperties('AWS::BedrockAgentCore::Runtime', {
-    NetworkConfiguration: { NetworkMode: 'VPC', NetworkModeConfig: vpc },
-  });
-  workloadTemplate.hasResourceProperties('AWS::BedrockAgentCore::CodeInterpreterCustom', {
-    NetworkConfiguration: { NetworkMode: 'VPC', VpcConfig: vpc },
-  });
-  workloadTemplate.resourceCountIs('AWS::EC2::SecurityGroup', 0);
-  const parameters: Record<string, { Default?: string }> = workloadTemplate.toJSON().Parameters;
-  assert(!Object.values(parameters).some(parameter => parameter.Default === '/lz/network/vpc-id'));
+  for (const [availabilityMode, zoneCount] of [[undefined, 0], ['single-az', 1], ['multi-az', 2]] as const) {
+    const stack = new Stack(new App({ context }), 'RegionalWorkload', {
+      env: { account: '111111111111', region: 'us-west-2' },
+      synthesizer: new DefaultStackSynthesizer({ qualifier: CDK_QUALIFIER }),
+    });
+    new AgentCoreRuntimeBaseline(stack, 'Agent', {
+      runtimeName: 'regional_test',
+      availabilityMode,
+      container: { directory: join(__dirname, '..', 'e2e', 'fixtures', 'agentcore-container') },
+    });
+    new AgentCoreCodeInterpreterBaseline(stack, 'Interpreter', { codeInterpreterName: 'regional_test', availabilityMode });
+    const workloadTemplate = Template.fromStack(stack);
+    const platformSubnets = { 'Fn::Split': [',', { Ref: Match.stringLikeRegexp('SsmParameterValuelznetworksubnetids') }] };
+    const vpc = {
+      Subnets: availabilityMode
+        ? Match.exact(Array.from({ length: zoneCount }, (_, index) => ({ 'Fn::Select': [index, platformSubnets] })))
+        : platformSubnets,
+      SecurityGroups: [{ Ref: Match.stringLikeRegexp('SsmParameterValuelznetworkruntimesecuritygroupid') }],
+    };
+    workloadTemplate.hasResourceProperties('AWS::BedrockAgentCore::Runtime', {
+      NetworkConfiguration: { NetworkMode: 'VPC', NetworkModeConfig: vpc },
+    });
+    workloadTemplate.hasResourceProperties('AWS::BedrockAgentCore::CodeInterpreterCustom', {
+      NetworkConfiguration: { NetworkMode: 'VPC', VpcConfig: vpc },
+    });
+    workloadTemplate.resourceCountIs('AWS::EC2::SecurityGroup', 0);
+    const parameters: Record<string, { Default?: string }> = workloadTemplate.toJSON().Parameters;
+    assert(!Object.values(parameters).some(parameter => parameter.Default === '/lz/network/vpc-id'));
+  }
 });

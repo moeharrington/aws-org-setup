@@ -7,7 +7,7 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
+import { AgentCoreGatewayBaseline, AgentCoreRuntimeBaseline, INVOKE_AGENT, parseAgentCoreAvailabilityMode } from '@lz/agentcore-constructs';
 
 // P4 human-approval workflow. The agent Runtime can only propose PENDING actions into `approval-agent-requests` (with
 // SHA-256 payload hash and 24h max TTL) and has zero IAM or Cedar permission to approve or execute the side effect.
@@ -110,7 +110,7 @@ requestsTable.grant(executorTool, 'dynamodb:GetItem', 'dynamodb:UpdateItem');
 ledgerTable.grant(executorTool, 'dynamodb:PutItem', 'dynamodb:GetItem');
 
 // IAM tools gateway: `proposals` is open to the agent Runtime and caller; `executor` is restricted to ExecutorRole.
-const tools = new AgentGateway(stack, 'Tools', { gatewayName: `${NAME}-tools`, protocol: 'mcp' });
+const tools = new AgentCoreGatewayBaseline(stack, 'Tools', { gatewayName: `${NAME}-tools`, protocol: 'mcp' });
 tools.addLambdaTool('proposals', {
   fn: proposalTool,
   tools: [
@@ -172,7 +172,7 @@ const approverInterceptor = new Function(stack, 'ApproverContextInterceptor', {
   timeout: Duration.seconds(10),
   logGroup: logGroup('ApproverContextInterceptor'),
 });
-const approvals = new AgentGateway(stack, 'Approvals', {
+const approvals = new AgentCoreGatewayBaseline(stack, 'Approvals', {
   gatewayName: `${NAME}-approvals`,
   protocol: 'mcp',
   authorizer: agentcore.GatewayAuthorizer.usingCognito({
@@ -203,11 +203,12 @@ approvals.addLambdaTool('approvals', {
 });
 approvals.permitScope('human-approvers', 'approvals', ['decide_refund'], APPROVALS_API.scope);
 
-const runtime = new AgentRuntime(stack, 'Agent', {
+const runtime = new AgentCoreRuntimeBaseline(stack, 'Agent', {
+  availabilityMode: parseAgentCoreAvailabilityMode(process.env.LZ_AVAILABILITY_MODE ?? app.node.tryGetContext('availabilityMode') ?? 'single-az'),
   runtimeName: NAME.replace(/-/g, '_'),
   codePath: join(__dirname, '..', 'agent'),
   models: [MODEL_ID],
-  environmentVariables: { TOOLS_GATEWAY_URL: tools.url, MODEL_ID },
+  environmentVariables: { TOOLS_GATEWAY_URL: tools.gatewayUrl!, MODEL_ID },
 });
 
 const callerRole = new iam.Role(stack, 'Caller', { assumedBy: new iam.AccountRootPrincipal() });
@@ -219,19 +220,19 @@ tools.grantInvoke(executorRole);
 tools.permitRoles('agent-proposals', 'proposals', ['propose_refund', 'get_approval_status'], [runtime.role, callerRole]);
 tools.permitRoles('trusted-executor', 'executor', ['execute_refund'], [executorRole]);
 
-const ingress = new AgentGateway(stack, 'Ingress', { gatewayName: `${NAME}-ingress`, protocol: 'http' });
+const ingress = new AgentCoreGatewayBaseline(stack, 'Ingress', { gatewayName: `${NAME}-ingress`, protocol: 'http' });
 ingress.addRuntimeTarget('agent', runtime);
 ingress.grantInvoke(callerRole);
 ingress.permitRoles('callers', 'agent', [INVOKE_AGENT], [callerRole]);
 
 const outputs = {
-  IngressGatewayUrl: ingress.url,
+  IngressGatewayUrl: ingress.gatewayUrl!,
   AgentTarget: 'agent',
   CallerRoleArn: callerRole.roleArn,
-  ToolsGatewayUrl: tools.url,
-  ApprovalsGatewayUrl: approvals.url,
+  ToolsGatewayUrl: tools.gatewayUrl!,
+  ApprovalsGatewayUrl: approvals.gatewayUrl!,
   ExecutorRoleArn: executorRole.roleArn,
-  RuntimeArn: runtime.arn,
+  RuntimeArn: runtime.agentRuntimeArn,
   UserPoolId: userPool.userPoolId,
   ApproverClientId: approverClient.userPoolClientId,
   ApproversGroup: APPROVERS_GROUP,

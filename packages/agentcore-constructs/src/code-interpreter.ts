@@ -1,14 +1,16 @@
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import type * as iam from 'aws-cdk-lib/aws-iam';
-import { Construct } from 'constructs';
-import { accountIsolatedSubnetIds, accountRuntimeSecurityGroup, agentCoreAccountVpc } from './account-vpc';
+import type { Construct } from 'constructs';
+import { agentCoreNetwork, type AgentCoreAvailabilityMode } from './account-vpc';
 
-export interface AgentCodeInterpreterProps {
+export interface AgentCoreCodeInterpreterBaselineProps {
   readonly codeInterpreterName: string;
   readonly description?: string;
   /** Existing VPC import for the account network. It must match the shared Runtime security group's VPC. */
   readonly vpc?: ec2.IVpc;
+  /** Use one or two isolated Availability Zones. Defaults to the existing VPC or platform subnet selection. */
+  readonly availabilityMode?: AgentCoreAvailabilityMode;
   readonly executionRole?: iam.IRole;
 }
 
@@ -16,46 +18,27 @@ export interface AgentCodeInterpreterProps {
  * Custom AgentCore Code Interpreter locked to VPC mode on the platform VPC's isolated subnets and shared Runtime
  * security group (AC-06), so sandbox code execution has zero direct internet egress and leaves no stack-owned SGs.
  */
-export class AgentCodeInterpreter extends Construct {
-  readonly codeInterpreter: agentcore.CodeInterpreterCustom;
+export class AgentCoreCodeInterpreterBaseline extends agentcore.CodeInterpreterCustom {
 
-  constructor(scope: Construct, id: string, props: AgentCodeInterpreterProps) {
-    super(scope, id);
-    const sharedSecurityGroup = accountRuntimeSecurityGroup(this);
-    this.codeInterpreter = new agentcore.CodeInterpreterCustom(this, 'CodeInterpreter', {
+  constructor(scope: Construct, id: string, props: AgentCoreCodeInterpreterBaselineProps) {
+    const network = agentCoreNetwork(scope, id, props.vpc, props.availabilityMode);
+    super(scope, id, {
       codeInterpreterCustomName: props.codeInterpreterName.replace(/-/g, '_'),
       description: props.description,
       executionRole: props.executionRole,
-      networkConfiguration: agentcore.CodeInterpreterNetworkConfiguration.usingVpc(this, {
-        vpc: props.vpc ?? agentCoreAccountVpc(this),
+      networkConfiguration: agentcore.CodeInterpreterNetworkConfiguration.usingVpc(network.scope, {
+        vpc: network.vpc,
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
-        securityGroups: [sharedSecurityGroup],
+        securityGroups: [network.securityGroup],
       }),
     });
-    if (!props.vpc) {
-      // The L2 uses a fixed-length subnet selection, while the deployed platform list can span multiple zones.
-      const interpreter = this.codeInterpreter.node.defaultChild as agentcore.CfnCodeInterpreterCustom;
+    if (network.subnets) {
+      // CloudFormation resolves the platform subnet list at deployment.
+      const interpreter = this.node.defaultChild as agentcore.CfnCodeInterpreterCustom;
       interpreter.networkConfiguration = {
         networkMode: 'VPC',
-        vpcConfig: { subnets: accountIsolatedSubnetIds(this), securityGroups: [sharedSecurityGroup.securityGroupId] },
+        vpcConfig: { subnets: network.subnets, securityGroups: [network.securityGroup.securityGroupId] },
       };
     }
-  }
-
-  get id(): string {
-    return this.codeInterpreter.codeInterpreterId;
-  }
-
-  get arn(): string {
-    return this.codeInterpreter.codeInterpreterArn;
-  }
-
-  get role(): iam.IRole {
-    return this.codeInterpreter.executionRole;
-  }
-
-  /** Grants `StartCodeInterpreterSession`, `InvokeCodeInterpreter`, and `StopCodeInterpreterSession` on this interpreter. */
-  grantUse(grantee: iam.IGrantable): iam.Grant {
-    return this.codeInterpreter.grantUse(grantee);
   }
 }

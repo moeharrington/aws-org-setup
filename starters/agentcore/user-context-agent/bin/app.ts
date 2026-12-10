@@ -6,7 +6,7 @@ import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
+import { AgentCoreGatewayBaseline, AgentCoreRuntimeBaseline, INVOKE_AGENT, parseAgentCoreAvailabilityMode } from '@lz/agentcore-constructs';
 
 // P2 interactive agent with user context. A signed-in user calls the users gateway with a user-client token; its
 // interceptor exchanges that for a tools-audience token, which the agent forwards to the user-tools gateway. That
@@ -103,7 +103,7 @@ const interceptor = (id: string, handler: string, environment: Record<string, st
   });
 
 // User-tools gateway: tools-audience tokens issued to the exchange client only.
-const userTools = new AgentGateway(stack, 'UserTools', {
+const userTools = new AgentCoreGatewayBaseline(stack, 'UserTools', {
   gatewayName: `${NAME}-user-tools`,
   protocol: 'mcp',
   authorizer: agentcore.GatewayAuthorizer.usingCognito({
@@ -128,11 +128,12 @@ userTools.addLambdaTool('records', {
 });
 userTools.permitScope('record-readers', 'records', ['get_my_records'], TOOLS_API.scope);
 
-const runtime = new AgentRuntime(stack, 'Agent', {
+const runtime = new AgentCoreRuntimeBaseline(stack, 'Agent', {
+  availabilityMode: parseAgentCoreAvailabilityMode(process.env.LZ_AVAILABILITY_MODE ?? app.node.tryGetContext('availabilityMode') ?? 'single-az'),
   runtimeName: NAME.replace(/-/g, '_'),
   codePath: join(__dirname, '..', 'agent'),
   models: [MODEL_ID],
-  environmentVariables: { USER_TOOLS_GATEWAY_URL: userTools.url, USER_TOKEN_HEADER, MODEL_ID },
+  environmentVariables: { USER_TOOLS_GATEWAY_URL: userTools.gatewayUrl!, USER_TOKEN_HEADER, MODEL_ID },
   allowlistedHeaders: [USER_TOKEN_HEADER],
 });
 
@@ -145,7 +146,7 @@ const exchange = interceptor('TokenExchangeInterceptor', 'exchange', {
   USER_TOKEN_HEADER,
 });
 exchangeSecret.grantRead(exchange);
-const users = new AgentGateway(stack, 'Users', {
+const users = new AgentCoreGatewayBaseline(stack, 'Users', {
   gatewayName: `${NAME}-users`,
   protocol: 'http',
   authorizer: agentcore.GatewayAuthorizer.usingCognito({ userPool, allowedClients: [userClient], allowedScopes: [AGENTS_API.scope] }),
@@ -155,10 +156,10 @@ users.addRuntimeTarget('agent', runtime, { allowedRequestHeaders: [USER_TOKEN_HE
 users.permitScope('agent-users', 'agent', [INVOKE_AGENT], AGENTS_API.scope);
 
 const outputs = {
-  GatewayUrl: users.url,
-  UserToolsGatewayUrl: userTools.url,
+  GatewayUrl: users.gatewayUrl!,
+  UserToolsGatewayUrl: userTools.gatewayUrl!,
   AgentTarget: 'agent',
-  RuntimeArn: runtime.arn,
+  RuntimeArn: runtime.agentRuntimeArn,
   UserPoolId: userPool.userPoolId,
   UserClientId: userClient.userPoolClientId,
   UsersGroup: USERS_GROUP,

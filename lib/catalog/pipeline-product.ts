@@ -120,6 +120,8 @@ const resolveSsm = (name: string) => `{{resolve:ssm:${name}}}`;
 export interface DeliveryPipelineOptions {
   readonly repositoryName: string;
   readonly branchName: string;
+  /** Placement selected on the Runtime starter product. Passed to CDK in packaging and deployment. */
+  readonly availabilityMode?: string;
   /** Optional packaging buildspec run once before Dev; its output artifact feeds Dev, Stg and Prd. */
   readonly packageBuildSpec?: Record<string, any>;
   /** Optional override for the deploy buildspec. */
@@ -134,6 +136,9 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
   PermissionsBoundary.of(stack).apply(ManagedPolicy.fromManagedPolicyName(stack, 'WorkloadBoundary', WORKLOAD_BOUNDARY_NAME));
 
   const { repositoryName, branchName } = options;
+  const patternEnvironment: Record<string, string> = options.availabilityMode === undefined
+    ? {}
+    : { LZ_AVAILABILITY_MODE: options.availabilityMode };
   const partition = Aws.PARTITION;
   const regional = (service: string, resource: string) => `arn:${partition}:${service}:${Aws.REGION}:${Aws.ACCOUNT_ID}:${resource}`;
   const bucketName = Fn.sub(PIPELINE_ARTIFACT_BUCKET_NAME);
@@ -284,7 +289,7 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
     ]);
     buildRoles.push(packageRole);
     const pkg = pipelineProject('PackageProject', 'package', packageRole, options.packageBuildSpec,
-      { LZ_STAGE: 'package' });
+      { LZ_STAGE: 'package', ...patternEnvironment });
     startedProjects.push(projectName('package'));
     deployInputArtifact = 'Packaged';
     stages.push({ name: 'Package', actions: [buildAction('Package', pkg.projectName, 1, 'Source', 'Packaged')] });
@@ -304,6 +309,7 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
       LZ_STAGE: env,
       LZ_TARGET_ACCOUNT: targetAccount,
       LZ_REGION: Aws.REGION,
+      ...patternEnvironment,
     }, options.privilegedDeploy);
     startedProjects.push(projectName(`deploy-${env}`));
     const approval = {

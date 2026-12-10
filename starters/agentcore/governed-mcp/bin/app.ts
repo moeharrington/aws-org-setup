@@ -4,7 +4,7 @@ import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import { AgentGateway } from '@lz/agentcore-constructs';
+import { AgentCoreGatewayBaseline } from '@lz/agentcore-constructs';
 
 // P1 governed MCP service: an IAM-authenticated MCP gateway that publishes a read-only inventory tool to approved
 // clients. The pipeline runs `npx cdk deploy --all` per stage with LZ_TARGET_ACCOUNT and LZ_REGION set.
@@ -22,7 +22,7 @@ const tool = new Function(stack, 'InventoryTool', {
   logGroup: new logs.LogGroup(stack, 'InventoryToolLogs', { retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY }),
 });
 
-const gateway = new AgentGateway(stack, 'Tools', { gatewayName: 'governed-mcp-tools', protocol: 'mcp' });
+const gateway = new AgentCoreGatewayBaseline(stack, 'Tools', { gatewayName: 'governed-mcp-tools', protocol: 'mcp' });
 gateway.addLambdaTool('inventory', {
   fn: tool,
   tools: [{
@@ -42,6 +42,6 @@ gateway.grantInvoke(client);
 gateway.permitRoles('inventory-readers', 'inventory', ['get_inventory'], [client]);
 gateway.forbidPromptAttacks('inventory-guardrail', 'inventory', ['get_inventory'], ['context.input.item']);
 
-new CfnOutput(stack, 'GatewayUrl', { value: gateway.url });
+new CfnOutput(stack, 'GatewayUrl', { value: gateway.gatewayUrl! });
 new CfnOutput(stack, 'ClientRoleArn', { value: client.roleArn });
 new CfnOutput(stack, 'ToolFunctionName', { value: tool.functionName });

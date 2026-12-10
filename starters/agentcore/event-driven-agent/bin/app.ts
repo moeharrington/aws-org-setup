@@ -9,7 +9,7 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
-import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '@lz/agentcore-constructs';
+import { AgentCoreGatewayBaseline, AgentCoreRuntimeBaseline, INVOKE_AGENT, parseAgentCoreAvailabilityMode } from '@lz/agentcore-constructs';
 
 // P3 event-driven agent. An SNS event starts a trigger Lambda, which calls the agent through an IAM ingress gateway
 // with its own role; the agent reads tickets through an IAM tools gateway with the Runtime role.
@@ -24,7 +24,7 @@ const stack = new Stack(app, 'EventDrivenAgent', {
 const logGroup = (id: string) =>
   new logs.LogGroup(stack, `${id}Logs`, { retention: logs.RetentionDays.ONE_WEEK, removalPolicy: RemovalPolicy.DESTROY });
 
-const tools = new AgentGateway(stack, 'Tools', { gatewayName: `${NAME}-tools`, protocol: 'mcp' });
+const tools = new AgentCoreGatewayBaseline(stack, 'Tools', { gatewayName: `${NAME}-tools`, protocol: 'mcp' });
 tools.addLambdaTool('tickets', {
   fn: new Function(stack, 'TicketTool', {
     runtime: Runtime.NODEJS_22_X,
@@ -44,16 +44,17 @@ tools.addLambdaTool('tickets', {
   }],
 });
 
-const runtime = new AgentRuntime(stack, 'Agent', {
+const runtime = new AgentCoreRuntimeBaseline(stack, 'Agent', {
+  availabilityMode: parseAgentCoreAvailabilityMode(process.env.LZ_AVAILABILITY_MODE ?? app.node.tryGetContext('availabilityMode') ?? 'single-az'),
   runtimeName: NAME.replace(/-/g, '_'),
   codePath: join(__dirname, '..', 'agent'),
   models: [MODEL_ID],
-  environmentVariables: { TOOLS_GATEWAY_URL: tools.url, MODEL_ID },
+  environmentVariables: { TOOLS_GATEWAY_URL: tools.gatewayUrl!, MODEL_ID },
 });
 tools.grantInvoke(runtime.role);
 tools.permitRoles('agent', 'tickets', ['get_ticket'], [runtime.role]);
 
-const ingress = new AgentGateway(stack, 'Ingress', { gatewayName: `${NAME}-ingress`, protocol: 'http' });
+const ingress = new AgentCoreGatewayBaseline(stack, 'Ingress', { gatewayName: `${NAME}-ingress`, protocol: 'http' });
 ingress.addRuntimeTarget('agent', runtime);
 
 const events = new sns.Topic(stack, 'Events', { topicName: `${NAME}-events` });
@@ -74,7 +75,7 @@ const trigger = new NodejsFunction(stack, 'Trigger', {
   runtime: Runtime.NODEJS_22_X,
   architecture: Architecture.ARM_64,
   entry: join(__dirname, '..', 'trigger', 'index.mjs'),
-  environment: { INGRESS_GATEWAY_URL: ingress.url, AGENT_TARGET: 'agent', STATUS_TABLE_NAME: statusTable.tableName },
+  environment: { INGRESS_GATEWAY_URL: ingress.gatewayUrl!, AGENT_TARGET: 'agent', STATUS_TABLE_NAME: statusTable.tableName },
   timeout: Duration.minutes(3),
   retryAttempts: 1,
   onFailure: new destinations.SqsDestination(dlq),
@@ -92,8 +93,8 @@ const outputs = {
   StatusTableName: statusTable.tableName,
   DeadLetterQueueUrl: dlq.queueUrl,
   TriggerLogGroup: triggerLogs.logGroupName,
-  RuntimeArn: runtime.arn,
-  ToolsGatewayUrl: tools.url,
-  IngressGatewayUrl: ingress.url,
+  RuntimeArn: runtime.agentRuntimeArn,
+  ToolsGatewayUrl: tools.gatewayUrl!,
+  IngressGatewayUrl: ingress.gatewayUrl!,
 };
 for (const [id, value] of Object.entries(outputs)) new CfnOutput(stack, id, { value });

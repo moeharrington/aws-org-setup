@@ -3,7 +3,7 @@ import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
 
-export interface AgentOAuthIdentityProps {
+export interface AgentCoreOAuth2CredentialProviderBaselineProps {
   readonly providerName: string;
   readonly clientId: string;
   /** Keep out of plaintext source: pass a Cognito `userPoolClientSecret` or Secrets Manager dynamic reference. */
@@ -14,60 +14,35 @@ export interface AgentOAuthIdentityProps {
   readonly authorizationServerMetadata?: agentcore.OAuth2AuthorizationServerMetadata;
   /** Optional RFC 8693 / RFC 7523 On-Behalf-Of (OBO) configuration when the IdP supports standard token exchange. */
   readonly onBehalfOf?: agentcore.CfnOAuth2CredentialProvider.OnBehalfOfTokenExchangeConfigProperty;
+}
+
+export interface AgentCoreIdentityBindingProps extends AgentCoreOAuth2CredentialProviderBaselineProps {
   /** Optional return URLs permitted for 3-legged OAuth (`USER_FEDERATION`) flows on the paired `WorkloadIdentity`. */
   readonly allowedReturnUrls?: string[];
   /** Optional explicit `WorkloadIdentity` name (`<providerName>_workload` by default). */
   readonly workloadIdentityName?: string;
 }
 
-/**
- * Pairs a Token Vault `OAuth2CredentialProvider` with a scoped `WorkloadIdentity` (AC-04) so designated workloads or
- * gateways retrieve M2M, 3LO (`USER_FEDERATION`), or RFC 8693 OBO tokens without exposing client secrets to agent code
- * or granting control-plane admin.
- */
-export class AgentOAuthIdentity extends Construct {
-  readonly provider: agentcore.OAuth2CredentialProvider;
-  readonly workloadIdentity: agentcore.WorkloadIdentity;
-
-  constructor(scope: Construct, id: string, props: AgentOAuthIdentityProps) {
-    super(scope, id);
-    const cleanName = props.providerName.replace(/-/g, '_');
-    this.provider = agentcore.OAuth2CredentialProvider.usingCustom(this, 'Provider', {
-      oAuth2CredentialProviderName: cleanName,
-      clientId: props.clientId,
-      clientSecret: props.clientSecret,
-      discoveryUrl: props.discoveryUrl,
-      authorizationServerMetadata: props.authorizationServerMetadata,
-    });
-    if (props.onBehalfOf) {
-      const cfn = this.provider.node.defaultChild as agentcore.CfnOAuth2CredentialProvider;
-      const config = cfn.oauth2ProviderConfigInput as agentcore.CfnOAuth2CredentialProvider.Oauth2ProviderConfigInputProperty;
-      const custom = config.customOauth2ProviderConfig as agentcore.CfnOAuth2CredentialProvider.CustomOauth2ProviderConfigInputProperty;
-      cfn.oauth2ProviderConfigInput = {
-        ...config,
-        customOauth2ProviderConfig: { ...custom, onBehalfOfTokenExchangeConfig: props.onBehalfOf },
-      };
+/** A custom token-vault OAuth2 provider with scoped access to its generated secret. */
+export class AgentCoreOAuth2CredentialProviderBaseline extends agentcore.OAuth2CredentialProvider {
+  constructor(scope: Construct, id: string, props: AgentCoreOAuth2CredentialProviderBaselineProps) {
+    if ((props.discoveryUrl === undefined) === (props.authorizationServerMetadata === undefined)) {
+      throw new Error(`${scope.node.path}/${id}: specify exactly one of discoveryUrl or authorizationServerMetadata`);
     }
-    this.workloadIdentity = new agentcore.WorkloadIdentity(this, 'WorkloadIdentity', {
-      workloadIdentityName: (props.workloadIdentityName ?? `${cleanName}_workload`).replace(/-/g, '_'),
-      allowedResourceOauth2ReturnUrls: props.allowedReturnUrls,
+    super(scope, id, {
+      oAuth2CredentialProviderName: props.providerName.replace(/-/g, '_'),
+      credentialProviderVendor: agentcore.OAuth2CredentialProviderVendor.CUSTOM.value,
+      oauth2ProviderConfigInput: {
+        customOauth2ProviderConfig: {
+          clientId: props.clientId,
+          clientSecret: props.clientSecret.unsafeUnwrap(),
+          oauthDiscovery: props.discoveryUrl === undefined
+            ? { authorizationServerMetadata: props.authorizationServerMetadata }
+            : { discoveryUrl: props.discoveryUrl },
+          onBehalfOfTokenExchangeConfig: props.onBehalfOf,
+        },
+      },
     });
-  }
-
-  get providerArn(): string {
-    return this.provider.credentialProviderArn;
-  }
-
-  get providerName(): string {
-    return this.provider.oAuth2CredentialProviderName;
-  }
-
-  get callbackUrl(): string | undefined {
-    return this.provider.callbackUrl;
-  }
-
-  get workloadIdentityName(): string {
-    return this.workloadIdentity.workloadIdentityName;
   }
 
   /** The generated Secrets Manager ARN suffix changes when the provider is recreated. */
@@ -75,7 +50,7 @@ export class AgentOAuthIdentity extends Construct {
     return Stack.of(this).formatArn({
       service: 'secretsmanager',
       resource: 'secret',
-      resourceName: `bedrock-agentcore-identity!default/oauth2/${this.providerName}-????????-??????`,
+      resourceName: `bedrock-agentcore-identity!default/oauth2/${this.oAuth2CredentialProviderName}-????????-??????`,
       arnFormat: ArnFormat.COLON_RESOURCE_NAME,
     });
   }
@@ -83,9 +58,7 @@ export class AgentOAuthIdentity extends Construct {
   /** Grants token retrieval and the service-required read of this provider's Token Vault secret. */
   grantTokenRetrieval(grantee: iam.IGrantable): void {
     const actions = ['bedrock-agentcore:GetResourceOauth2Token', 'bedrock-agentcore:CompleteResourceTokenAuth'];
-    this.provider.grant(grantee, ...actions);
-    this.workloadIdentity.grant(grantee, ...actions);
-    this.workloadIdentity.grantUse(grantee);
+    this.grant(grantee, ...actions);
     iam.Grant.addToPrincipal({
       grantee,
       actions: ['secretsmanager:GetSecretValue'],
@@ -104,7 +77,7 @@ export class AgentOAuthIdentity extends Construct {
     const credential = agentcore.GatewayCredentialProvider.fromOauthIdentityArn({
       scopes: options.scopes,
       customParameters: options.customParameters,
-      providerArn: this.providerArn,
+      providerArn: this.credentialProviderArn,
       secretArn: this.secretArnPattern,
     });
     return {
@@ -113,8 +86,30 @@ export class AgentOAuthIdentity extends Construct {
       // This CDK version's L2 does not render the grant type or return URL.
       _render: () => ({
         credentialProviderType: credential.credentialProviderType,
-        credentialProvider: { oauthCredentialProvider: { providerArn: this.providerArn, ...options } },
+        credentialProvider: { oauthCredentialProvider: { providerArn: this.credentialProviderArn, ...options } },
       }),
     };
+  }
+}
+
+/** Pairs the scoped OAuth2 credential provider with the workload identity authorized to retrieve its tokens. */
+export class AgentCoreIdentityBinding extends Construct {
+  readonly provider: AgentCoreOAuth2CredentialProviderBaseline;
+  readonly workloadIdentity: agentcore.WorkloadIdentity;
+
+  constructor(scope: Construct, id: string, props: AgentCoreIdentityBindingProps) {
+    super(scope, id);
+    this.provider = new AgentCoreOAuth2CredentialProviderBaseline(this, 'Provider', props);
+    this.workloadIdentity = new agentcore.WorkloadIdentity(this, 'WorkloadIdentity', {
+      workloadIdentityName: (props.workloadIdentityName ?? `${this.provider.oAuth2CredentialProviderName}_workload`).replace(/-/g, '_'),
+      allowedResourceOauth2ReturnUrls: props.allowedReturnUrls,
+    });
+  }
+
+  /** Grants token retrieval on the provider and its paired workload identity. */
+  grantTokenRetrieval(grantee: iam.IGrantable): void {
+    this.provider.grantTokenRetrieval(grantee);
+    this.workloadIdentity.grant(grantee, 'bedrock-agentcore:GetResourceOauth2Token', 'bedrock-agentcore:CompleteResourceTokenAuth');
+    this.workloadIdentity.grantUse(grantee);
   }
 }

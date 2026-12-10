@@ -7,8 +7,8 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as ecr_assets from 'aws-cdk-lib/aws-ecr-assets';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import { Construct } from 'constructs';
-import { accountIsolatedSubnetIds, accountRuntimeSecurityGroup, agentCoreAccountVpc } from './account-vpc';
+import type { Construct } from 'constructs';
+import { agentCoreNetwork, type AgentCoreAvailabilityMode } from './account-vpc';
 import {
   A2A_CORRELATION_HEADER,
   A2A_HEADERS,
@@ -27,7 +27,7 @@ export const RUNTIME_INVOKE_ACTIONS = [
   'bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStreamForUser',
 ];
 
-export interface AgentRuntimeContainerArtifact {
+export interface AgentCoreRuntimeContainerArtifact {
   /** Docker context for an ARM64 image built and published by CDK. */
   readonly directory?: string;
   /** Repository for an explicitly supplied existing image (`cdk-lz-container-assets-<account>-<region>` by default). */
@@ -36,12 +36,14 @@ export interface AgentRuntimeContainerArtifact {
   readonly tagOrDigest?: string;
 }
 
-interface AgentRuntimeBaseProps {
+interface AgentCoreRuntimeBaselineBaseProps {
   readonly runtimeName: string;
   /** Optional explicit IAM execution role name (useful when cross-account gateways permit this Runtime's role ARN). */
   readonly roleName?: string;
   /** Existing VPC import for the account network. It must match the shared Runtime security group's VPC. */
   readonly vpc?: ec2.IVpc;
+  /** Use one or two isolated Availability Zones. Defaults to the existing VPC or platform subnet selection. */
+  readonly availabilityMode?: AgentCoreAvailabilityMode;
   /** Bedrock model or inference profile IDs the agent may invoke, e.g. `us.amazon.nova-lite-v1:0`. */
   readonly models?: string[];
   readonly environmentVariables?: Record<string, string>;
@@ -51,7 +53,7 @@ interface AgentRuntimeBaseProps {
   readonly acceptDelegation?: boolean | A2ADelegationBudget;
 }
 
-export type AgentRuntimeProps = AgentRuntimeBaseProps & (
+export type AgentCoreRuntimeBaselineProps = AgentCoreRuntimeBaselineBaseProps & (
   | {
       /** Directory with `main.py`, any other `.py` modules and `requirements.txt` for ZIP packaging. */
       readonly codePath: string;
@@ -60,7 +62,7 @@ export type AgentRuntimeProps = AgentRuntimeBaseProps & (
   | {
       readonly codePath?: never;
       /** ARM64 ECR image. Requires `ecr.api`, `ecr.dkr` and S3 VPC endpoints. */
-      readonly container: AgentRuntimeContainerArtifact;
+      readonly container: AgentCoreRuntimeContainerArtifact;
     }
 );
 
@@ -69,26 +71,26 @@ export type AgentRuntimeProps = AgentRuntimeBaseProps & (
  * opt-in ARM64 ECR container images). Its resource policy denies invocation to everyone except the gateways passed to
  * `allowGateway`, so it can only be reached through a gateway.
  */
-export class AgentRuntime extends Construct {
-  readonly runtime: agentcore.Runtime;
+export class AgentCoreRuntimeBaseline extends agentcore.Runtime {
   private readonly gatewayRoles: iam.IRole[] = [];
   private readonly envVars: Record<string, string>;
 
-  constructor(scope: Construct, id: string, props: AgentRuntimeProps) {
-    super(scope, id);
-    const { account, region } = Stack.of(this);
+  constructor(scope: Construct, id: string, props: AgentCoreRuntimeBaselineProps) {
+    const { account, region } = Stack.of(scope);
+    const path = `${scope.node.path}/${id}`;
     if (Boolean(props.codePath) === Boolean(props.container)) {
-      throw new Error(`${this.node.path}: specify exactly one of codePath (ZIP) or container (ECR image)`);
+      throw new Error(`${path}: specify exactly one of codePath (ZIP) or container (ECR image)`);
     }
-    this.envVars = { ...(props.environmentVariables ?? {}) };
+    const network = agentCoreNetwork(scope, id, props.vpc, props.availabilityMode);
+    const envVars = { ...(props.environmentVariables ?? {}) };
     const allowlisted = new Set(props.allowlistedHeaders ?? []);
     if (props.acceptDelegation) {
       const budget = validateDelegationBudget(typeof props.acceptDelegation === 'object' ? props.acceptDelegation : {});
       for (const h of A2A_HEADERS) allowlisted.add(h);
-      this.envVars.A2A_CORRELATION_HEADER ??= A2A_CORRELATION_HEADER;
-      this.envVars.A2A_HOP_HEADER ??= A2A_HOP_HEADER;
-      this.envVars.A2A_MAX_HOPS ??= String(budget.maxHops);
-      this.envVars.A2A_TIMEOUT_SECONDS ??= String(budget.timeoutSeconds);
+      envVars.A2A_CORRELATION_HEADER ??= A2A_CORRELATION_HEADER;
+      envVars.A2A_HOP_HEADER ??= A2A_HOP_HEADER;
+      envVars.A2A_MAX_HOPS ??= String(budget.maxHops);
+      envVars.A2A_TIMEOUT_SECONDS ??= String(budget.timeoutSeconds);
     }
 
     let ecrPullRepository: ecr.IRepository | undefined;
@@ -102,16 +104,16 @@ export class AgentRuntime extends Construct {
       } else if (ref) {
         const repo =
           repository ??
-          ecr.Repository.fromRepositoryName(this, 'ContainerAssetsRepo', `cdk-lz-container-assets-${account}-${region}`);
+          ecr.Repository.fromRepositoryName(network.scope, 'ContainerAssetsRepo', `cdk-lz-container-assets-${account}-${region}`);
         if (ref.startsWith('sha256:')) {
-          if (!/^sha256:[0-9a-f]{64}$/.test(ref)) throw new Error(`${this.node.path}: invalid image digest '${ref}'`);
+          if (!/^sha256:[0-9a-f]{64}$/.test(ref)) throw new Error(`${path}: invalid image digest '${ref}'`);
           agentRuntimeArtifact = agentcore.AgentRuntimeArtifact.fromImageUri(repo.repositoryUriForDigest(ref));
           ecrPullRepository = repo;
         } else {
           agentRuntimeArtifact = agentcore.AgentRuntimeArtifact.fromEcrRepository(repo, ref);
         }
       } else {
-        throw new Error(`${this.node.path}: container requires a directory or tagOrDigest`);
+        throw new Error(`${path}: container requires a directory or tagOrDigest`);
       }
     } else {
       // Pipeline builds pre-package `codePath/_bundle` once and promote those exact bytes across stages.
@@ -130,37 +132,37 @@ export class AgentRuntime extends Construct {
             bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(codePath, dir) } },
           });
     }
-    const sharedSecurityGroup = accountRuntimeSecurityGroup(this);
-    this.runtime = new agentcore.Runtime(this, 'Runtime', {
+    super(scope, id, {
       runtimeName: props.runtimeName,
       agentRuntimeArtifact,
-      networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(this, {
-        vpc: props.vpc ?? agentCoreAccountVpc(this),
+      networkConfiguration: agentcore.RuntimeNetworkConfiguration.usingVpc(network.scope, {
+        vpc: network.vpc,
         vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
-        securityGroups: [sharedSecurityGroup],
+        securityGroups: [network.securityGroup],
       }),
-      environmentVariables: this.envVars,
+      environmentVariables: envVars,
       requestHeaderConfiguration: allowlisted.size > 0 ? { allowlistedHeaders: [...allowlisted] } : undefined,
     });
-    if (!props.vpc) {
-      // The L2's subnet selection needs a fixed length. CloudFormation can resolve the full regional list at deploy time.
-      const runtime = this.runtime.node.defaultChild as agentcore.CfnRuntime;
+    this.envVars = envVars;
+    const runtime = this.node.defaultChild as agentcore.CfnRuntime;
+    if (network.subnets) {
+      // CloudFormation resolves the platform subnet list at deployment.
       runtime.networkConfiguration = {
         networkMode: 'VPC',
-        networkModeConfig: { subnets: accountIsolatedSubnetIds(this), securityGroups: [sharedSecurityGroup.securityGroupId] },
+        networkModeConfig: { subnets: network.subnets, securityGroups: [network.securityGroup.securityGroupId] },
       };
     }
     if (props.container) {
-      ecrPullRepository?.grantPull(this.runtime.role);
-      const defaultPolicy = this.runtime.role.node.tryFindChild('DefaultPolicy');
-      if (defaultPolicy) this.runtime.node.defaultChild!.node.addDependency(defaultPolicy);
+      ecrPullRepository?.grantPull(this.role);
+      const defaultPolicy = this.role.node.tryFindChild('DefaultPolicy');
+      if (defaultPolicy) runtime.node.addDependency(defaultPolicy);
     }
     if (props.roleName) {
-      (this.runtime.role.node.defaultChild as iam.CfnRole).roleName = props.roleName;
+      (this.role.node.defaultChild as iam.CfnRole).roleName = props.roleName;
     }
     for (const model of props.models ?? []) {
       const foundationModel = model.replace(/^(us|eu|apac|global)\./, '');
-      this.runtime.addToRolePolicy(new iam.PolicyStatement({
+      this.addToRolePolicy(new iam.PolicyStatement({
         actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
         resources: [
           `arn:aws:bedrock:${region}:${account}:inference-profile/${model}`,
@@ -169,7 +171,7 @@ export class AgentRuntime extends Construct {
       }));
     }
 
-    const arn = this.runtime.agentRuntimeArn;
+    const arn = this.agentRuntimeArn;
     const callers = () => this.gatewayRoles.map((role) => role.roleArn);
     // L1: the Runtime L2 has no resource policy API.
     new agentcore.CfnResourcePolicy(this, 'ResourcePolicy', {
@@ -195,14 +197,6 @@ export class AgentRuntime extends Construct {
     });
   }
 
-  get role(): iam.IRole {
-    return this.runtime.role;
-  }
-
-  get arn(): string {
-    return this.runtime.agentRuntimeArn;
-  }
-
   /** Sets or updates a Runtime environment variable before synthesis. */
   addEnvironment(key: string, value: string): void {
     this.envVars[key] = value;
@@ -211,7 +205,7 @@ export class AgentRuntime extends Construct {
   /** Lets the gateway's role, and only gateway roles, invoke this Runtime. */
   allowGateway(gatewayRole: iam.IRole): void {
     this.gatewayRoles.push(gatewayRole);
-    this.runtime.grantInvokeRuntime(gatewayRole);
+    this.grantInvokeRuntime(gatewayRole);
   }
 }
 

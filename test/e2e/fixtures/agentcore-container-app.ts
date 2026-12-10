@@ -1,7 +1,7 @@
 import { App, CfnOutput, DefaultStackSynthesizer, Stack } from 'aws-cdk-lib';
 import { AccountPrincipal, ManagedPolicy, PermissionsBoundary, Role } from 'aws-cdk-lib/aws-iam';
 import { join } from 'node:path';
-import { AgentGateway, AgentRuntime, INVOKE_AGENT } from '../../../packages/agentcore-constructs/src';
+import { AgentCoreGatewayBaseline, AgentCoreRuntimeBaseline, INVOKE_AGENT } from '../../../packages/agentcore-constructs/src';
 
 const account = process.env.LZ_TARGET_ACCOUNT;
 const region = process.env.LZ_REGION;
@@ -16,16 +16,16 @@ PermissionsBoundary.of(stack).apply(ManagedPolicy.fromManagedPolicyName(stack, '
 const caller = new Role(stack, 'Caller', {
   assumedBy: new AccountPrincipal(account),
 });
-const runtime = new AgentRuntime(stack, 'Agent', {
+const runtime = new AgentCoreRuntimeBaseline(stack, 'Agent', {
   runtimeName: `e2e_container_${suffix}`,
   container: { directory: join(__dirname, 'agentcore-container') },
 });
-const ingress = new AgentGateway(stack, 'Ingress', { gatewayName: name, protocol: 'http' });
+const ingress = new AgentCoreGatewayBaseline(stack, 'Ingress', { gatewayName: name, protocol: 'http' });
 ingress.addRuntimeTarget('agent', runtime);
 ingress.permitRoles('invoke', 'agent', [INVOKE_AGENT], [caller]);
 ingress.grantInvoke(caller);
 
 new CfnOutput(stack, 'CallerRoleArn', { value: caller.roleArn });
-new CfnOutput(stack, 'GatewayUrl', { value: ingress.url });
-new CfnOutput(stack, 'RuntimeId', { value: runtime.runtime.agentRuntimeId });
-new CfnOutput(stack, 'RuntimeArn', { value: runtime.arn });
+new CfnOutput(stack, 'GatewayUrl', { value: ingress.gatewayUrl! });
+new CfnOutput(stack, 'RuntimeId', { value: runtime.agentRuntimeId });
+new CfnOutput(stack, 'RuntimeArn', { value: runtime.agentRuntimeArn });

@@ -4,7 +4,7 @@ import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import type { IFunction } from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
-import { Construct } from 'constructs';
+import type { Construct } from 'constructs';
 import {
   A2A_CORRELATION_HEADER,
   A2A_HEADERS,
@@ -12,7 +12,7 @@ import {
   validateDelegationBudget,
   type A2ADelegationBudget,
 } from './a2a';
-import { AgentRuntime } from './runtime';
+import { AgentCoreRuntimeBaseline } from './runtime';
 
 /** Policy action of a Runtime target on an HTTP gateway. */
 export const INVOKE_AGENT = 'POST:/invocations';
@@ -80,7 +80,7 @@ export function resolveRolePrincipal(principal: PermittedRolePrincipal, gatewayA
   );
 }
 
-export interface AgentGatewayProps {
+export interface AgentCoreGatewayBaselineProps {
   readonly gatewayName: string;
   /** `mcp` publishes tools; `http` fronts agent Runtimes. */
   readonly protocol: 'mcp' | 'http';
@@ -99,7 +99,7 @@ export interface AgentGatewayProps {
  * A gateway whose policy engine always enforces, so it denies every call no `permit*` policy allows, and whose
  * application logs go to a log group with a short retention.
  */
-export class AgentGateway extends Construct {
+export class AgentCoreGatewayBaseline extends agentcore.Gateway {
   /** Grants `bedrock-agentcore:InvokeGateway` on a remote/cross-account gateway ARN to a local IAM principal. */
   static grantInvokeByArn(grantee: iam.IGrantable, gatewayArn: string): iam.Grant {
     return iam.Grant.addToPrincipal({
@@ -109,31 +109,31 @@ export class AgentGateway extends Construct {
     });
   }
 
-  readonly gateway: agentcore.Gateway;
   readonly policyEngine: agentcore.PolicyEngine;
-  private readonly protocol: AgentGatewayProps['protocol'];
+  private readonly protocol: AgentCoreGatewayBaselineProps['protocol'];
   private readonly targets = new Map<string, Construct>();
   private readonly crossAccountIds = new Set<string>();
   private readonly crossAccountRolePatterns = new Set<string>();
   private gatewayResourcePolicy?: agentcore.CfnResourcePolicy;
 
-  constructor(scope: Construct, id: string, props: AgentGatewayProps) {
-    super(scope, id);
-    this.protocol = props.protocol;
-    this.policyEngine =
-      props.policyEngine ?? new agentcore.PolicyEngine(this, 'PolicyEngine', { policyEngineName: snake(props.gatewayName) });
-    this.gateway = new agentcore.Gateway(this, 'Gateway', {
+  constructor(scope: Construct, id: string, props: AgentCoreGatewayBaselineProps) {
+    const policyEngine = props.policyEngine ?? new agentcore.PolicyEngine(scope, `${id}PolicyEngine`, {
+      policyEngineName: snake(props.gatewayName),
+    });
+    super(scope, id, {
       gatewayName: props.gatewayName,
       protocolConfiguration: props.mcpVersions
         ? agentcore.GatewayProtocol.mcp({ supportedVersions: props.mcpVersions })
         : undefined,
       authorizerConfiguration: props.authorizer ?? agentcore.GatewayAuthorizer.usingAwsIam(),
-      policyEngineConfiguration: { policyEngine: this.policyEngine, mode: agentcore.PolicyEngineMode.ENFORCE },
+      policyEngineConfiguration: { policyEngine, mode: agentcore.PolicyEngineMode.ENFORCE },
       interceptorConfigurations: props.interceptors,
     });
+    this.protocol = props.protocol;
+    this.policyEngine = policyEngine;
     if (props.protocol === 'http') {
       // HTTP gateways have no protocol type; the L2 always renders MCP.
-      const cfn = this.gateway.node.defaultChild as agentcore.CfnGateway;
+      const cfn = this.node.defaultChild as agentcore.CfnGateway;
       cfn.protocolType = undefined;
       cfn.protocolConfiguration = undefined;
     }
@@ -142,30 +142,14 @@ export class AgentGateway extends Construct {
       retention: props.logRetention ?? logs.RetentionDays.ONE_WEEK,
       removalPolicy: RemovalPolicy.DESTROY,
     });
-    agentcore.configureLoggingDelivery(this.gateway, this.gateway.gatewayArn, [
+    agentcore.configureLoggingDelivery(this, this.gatewayArn, [
       { logType: agentcore.LogType.APPLICATION_LOGS, destination: agentcore.LoggingDestination.cloudWatchLogs(logGroup) },
     ]);
   }
 
-  get arn(): string {
-    return this.gateway.gatewayArn;
-  }
-
-  get url(): string {
-    return this.gateway.gatewayUrl!;
-  }
-
-  get role(): iam.IRole {
-    return this.gateway.role;
-  }
-
-  grantInvoke(grantee: iam.IGrantable): iam.Grant {
-    return this.gateway.grantInvoke(grantee);
-  }
-
   /** Publishes the function's tools; only the gateway role may invoke it. */
   addLambdaTool(targetName: string, options: { fn: IFunction; tools: agentcore.ToolDefinition[]; allowedRequestHeaders?: string[] }) {
-    const target = this.gateway.addLambdaTarget(`${pascal(targetName)}Target`, {
+    const target = this.addLambdaTarget(`${pascal(targetName)}Target`, {
       gatewayTargetName: targetName,
       lambdaFunction: options.fn,
       toolSchema: agentcore.ToolSchema.fromInline(options.tools),
@@ -201,7 +185,7 @@ export class AgentGateway extends Construct {
       options.allowedRequestHeaders || options.allowedQueryParameters
         ? { allowedRequestHeaders: options.allowedRequestHeaders, allowedQueryParameters: options.allowedQueryParameters }
         : undefined;
-    const target = this.gateway.addApiGatewayTarget(`${pascal(targetName)}Target`, {
+    const target = this.addApiGatewayTarget(`${pascal(targetName)}Target`, {
       gatewayTargetName: targetName,
       restApi: options.restApi,
       stage: options.stage,
@@ -227,7 +211,7 @@ export class AgentGateway extends Construct {
     },
   ) {
     if (this.protocol !== 'mcp') throw new Error(`${this.node.path}: OpenAPI tools need an mcp gateway`);
-    const target = this.gateway.addOpenApiTarget(`${pascal(targetName)}Target`, {
+    const target = this.addOpenApiTarget(`${pascal(targetName)}Target`, {
       gatewayTargetName: targetName,
       apiSchema: options.apiSchema,
       validateOpenApiSchema: options.validateOpenApiSchema,
@@ -244,8 +228,8 @@ export class AgentGateway extends Construct {
     return target;
   }
 
-  /** Connects a remote HTTPS MCP server (such as another `AgentGateway`) as a governed target on this MCP gateway. */
-  addMcpServerTarget(
+  /** Connects a remote HTTPS MCP server (such as another `AgentCoreGatewayBaseline`) as a governed target on this MCP gateway. */
+  addGovernedMcpServerTarget(
     targetName: string,
     options: {
       endpoint: string;
@@ -258,11 +242,11 @@ export class AgentGateway extends Construct {
     if (this.protocol !== 'mcp') throw new Error(`${this.node.path}: MCP server targets need an mcp gateway`);
     const { region } = Stack.of(this);
     if (options.gatewayArn) {
-      this.gateway.role.addToPrincipalPolicy(
+      this.role.addToPrincipalPolicy(
         new iam.PolicyStatement({ actions: agentcore.GATEWAY_INVOKE_PERMS, resources: [options.gatewayArn] }),
       );
     }
-    const target = this.gateway.addMcpServerTarget(`${pascal(targetName)}Target`, {
+    const target = super.addMcpServerTarget(`${pascal(targetName)}Target`, {
       gatewayTargetName: targetName,
       endpoint: options.endpoint,
       credentialProviderConfigurations: [
@@ -280,14 +264,14 @@ export class AgentGateway extends Construct {
   }
 
   /** Routes `<url>/<targetName>/invocations` to the Runtime and adds this gateway to the Runtime's allowed callers. */
-  addRuntimeTarget(targetName: string, runtime: AgentRuntime, options: { allowedRequestHeaders?: string[] } = {}) {
+  addRuntimeTarget(targetName: string, runtime: AgentCoreRuntimeBaseline, options: { allowedRequestHeaders?: string[] } = {}) {
     if (this.protocol !== 'http') throw new Error(`${this.node.path}: Runtime targets need an http gateway`);
-    runtime.allowGateway(this.gateway.role);
+    runtime.allowGateway(this.role);
     // L1: the L2 GatewayTarget only models MCP target kinds, not an HTTP Runtime target.
     const target = new agentcore.CfnGatewayTarget(this, `${pascal(targetName)}Target`, {
-      gatewayIdentifier: this.gateway.gatewayId,
+      gatewayIdentifier: this.gatewayId,
       name: targetName,
-      targetConfiguration: { http: { agentcoreRuntime: { arn: runtime.arn, qualifier: 'DEFAULT' } } },
+      targetConfiguration: { http: { agentcoreRuntime: { arn: runtime.agentRuntimeArn, qualifier: 'DEFAULT' } } },
       credentialProviderConfigurations: [{ credentialProviderType: 'GATEWAY_IAM_ROLE' }],
       metadataConfiguration: options.allowedRequestHeaders ? { allowedRequestHeaders: options.allowedRequestHeaders } : undefined,
     });
@@ -299,21 +283,21 @@ export class AgentGateway extends Construct {
   }
 
   /**
-   * Wires governed A2A delegation from one or more supervisor Runtimes (or roles) to a specialist `AgentRuntime`
+   * Wires governed A2A delegation from one or more supervisor Runtimes (or roles) to a specialist `AgentCoreRuntimeBaseline`
    * through this HTTP gateway: propagates `A2A_HEADERS` (`Correlation-Id`, `Agent-Hop`), sets hop/timeout budget env
    * vars on supervisor Runtimes, grants gateway IAM invoke, and permits only those supervisors in Cedar.
    */
   delegateToRuntime(
     targetName: string,
-    specialist: AgentRuntime,
-    supervisors: Array<AgentRuntime | iam.IRole>,
+    specialist: AgentCoreRuntimeBaseline,
+    supervisors: Array<AgentCoreRuntimeBaseline | iam.IRole>,
     options: A2ADelegationBudget & { policyName?: string; allowedRequestHeaders?: string[] } = {},
   ) {
     const budget = validateDelegationBudget(options);
     const headers = [...new Set([...A2A_HEADERS, ...(options.allowedRequestHeaders ?? [])])];
     const target = this.addRuntimeTarget(targetName, specialist, { allowedRequestHeaders: headers });
     const supervisorRoles = supervisors.map((s) => {
-      if (s instanceof AgentRuntime) {
+      if (s instanceof AgentCoreRuntimeBaseline) {
         s.addEnvironment('A2A_CORRELATION_HEADER', A2A_CORRELATION_HEADER);
         s.addEnvironment('A2A_HOP_HEADER', A2A_HOP_HEADER);
         s.addEnvironment('A2A_MAX_HOPS', String(budget.maxHops));
@@ -356,18 +340,18 @@ export class AgentGateway extends Construct {
   forbidPromptAttacks(policyName: string, targetName: string, actions: string[], fieldPaths: string[], threshold = '0.4') {
     const target = this.targets.get(targetName);
     if (!target) throw new Error(`${this.node.path}: no target ${targetName}`);
-    this.gateway.role.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['bedrock:InvokeGuardrailChecks'], resources: ['*'] }));
+    this.role.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['bedrock:InvokeGuardrailChecks'], resources: ['*'] }));
     const names = actions.map((action) => `AgentCore::Action::"${targetName}___${action}"`);
     const action = names.length === 1 ? `action == ${names[0]}` : `action in [${names.join(', ')}]`;
     const statement = `forbid(
   principal,
   ${action},
-  resource == AgentCore::Gateway::"${this.gateway.gatewayArn}"
+  resource == AgentCore::Gateway::"${this.gatewayArn}"
 ) when guardrails {
   BedrockGuardrails::PromptAttack(["JAILBREAK", "PROMPT_INJECTION"], [${fieldPaths.join(', ')}]).maxConfidenceScore().greaterThan(decimal("${threshold}"))
 };`;
     const policy = this.policyEngine.addPolicy(pascal(policyName), {
-      policyName: snake(`${this.gateway.gatewayName}-${policyName}`),
+      policyName: snake(`${this.gatewayName}-${policyName}`),
       // Without an OAuthUser permit on an IAM gateway, Cedar's static analyzer flags `principal` forbid as overly restrictive.
       validationMode: agentcore.PolicyValidationMode.IGNORE_ALL_FINDINGS,
       statement: agentcore.PolicyStatement.fromCedar(statement),
@@ -385,11 +369,11 @@ export class AgentGateway extends Construct {
     const action = names.length === 1 ? `action == ${names[0]}` : `action in [${names.join(', ')}]`;
     const policy = this.policyEngine.addPolicy(pascal(policyName), {
       // Policy names are unique in the account, not just in the engine.
-      policyName: snake(`${this.gateway.gatewayName}-${policyName}`),
+      policyName: snake(`${this.gatewayName}-${policyName}`),
       statement: agentcore.PolicyStatement.fromCedar(`permit(
   principal is AgentCore::${principal},
   ${action},
-  resource == AgentCore::Gateway::"${this.gateway.gatewayArn}"
+  resource == AgentCore::Gateway::"${this.gatewayArn}"
 ) when {
   ${condition}
 };`),
@@ -400,7 +384,7 @@ export class AgentGateway extends Construct {
   }
 
   private ensureRolePolicyBefore(target: Construct) {
-    const defaultPolicy = this.gateway.role.node.tryFindChild('DefaultPolicy');
+    const defaultPolicy = this.role.node.tryFindChild('DefaultPolicy');
     if (defaultPolicy) target.node.addDependency(defaultPolicy);
   }
 
@@ -408,7 +392,7 @@ export class AgentGateway extends Construct {
     if (this.gatewayResourcePolicy) return;
     // L1: Gateway L2 has no resource-policy API; required by AWS IAM for cross-account InvokeGateway callers.
     this.gatewayResourcePolicy = new agentcore.CfnResourcePolicy(this, 'ResourcePolicy', {
-      resourceArn: this.gateway.gatewayArn,
+      resourceArn: this.gatewayArn,
       policy: Lazy.string({
         produce: () =>
           Stack.of(this).toJsonString({
@@ -419,7 +403,7 @@ export class AgentGateway extends Construct {
                 Effect: 'Allow',
                 Principal: { AWS: [...this.crossAccountIds].sort().map((a) => `arn:aws:iam::${a}:root`) },
                 Action: 'bedrock-agentcore:InvokeGateway',
-                Resource: this.gateway.gatewayArn,
+                Resource: this.gatewayArn,
                 Condition: { ArnLike: { 'aws:PrincipalArn': [...this.crossAccountRolePatterns].sort() } },
               },
             ],

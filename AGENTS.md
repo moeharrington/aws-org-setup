@@ -35,6 +35,7 @@ The app's `cdk.json` needs the `lz` bootstrap qualifier and the `lz-workload-bou
 
 ## CDK constructs
 
+- A custom construct representing one native resource extends that resource's L2 when available. Put the landing-zone defaults on the subclass. Use composition for patterns that coordinate multiple independent resources.
 - Declare Docker build contexts with CDK image assets in the workload app. `cdk deploy` builds and publishes the image in dev and in the container pipeline. Use `lz-container-pipeline` v2 for those CI/CD builds.
 - If `aws-cdk-lib` has an L2 (or an L2 helper such as `configureLoggingDelivery`) for a resource, use it. Don't drop to the L1 because one property is missing; keep the L2 and patch that property through its `node.defaultChild` (typed L1 setters first, then `addPropertyOverride` / `addPropertyDeletionOverride`).
 - Use an L1 only when there is no L2, or the L2 can't model the case at all (e.g. a target kind outside its enum, a resource that must be conditional on a template parameter, or an L2 that adds policy you can't remove). Say why in one comment line.

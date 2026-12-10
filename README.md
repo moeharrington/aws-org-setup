@@ -214,7 +214,7 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
   that validates `cdk.json` and synthesized templates (rejecting team VPCs, non-VPC Runtimes, and unguarded Gateways),
   builds `agent/_bundle` once per commit, and writes `release-manifest.json` (`commitId` + `agentBundleSha256`),
   verified by every deploy stage before `cdk deploy`.
-- **ARM64 container assets:** use `new AgentRuntime(..., { runtimeName, container: { directory: 'agent' } })` with
+- **ARM64 container assets:** use `new AgentCoreRuntimeBaseline(..., { runtimeName, container: { directory: 'agent' } })` with
   `@lz/agentcore-constructs` 0.4.1 or later and the opt-in `lz-container-pipeline` v2. The directory is the app's Docker
   context and can be anywhere in its repository.
   Each approved stage validates its synthesized assembly, then `cdk deploy --app cdk.out` builds and publishes the
@@ -224,7 +224,7 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
   Docker is enabled on the container pipeline's deploy projects.
 - **Delegated Cognito tokens:** use an Essentials or Plus pool with Managed Login v2 and enable
   `ALLOW_TOKEN_EXCHANGE_DELEGATION` on the confidential exchange client. Request a registered downstream audience
-  and only the scopes the user token and exchange client both allow. `AgentOAuthIdentity` scopes the workload-token,
+  and only the scopes the user token and exchange client both allow. `AgentCoreIdentityBinding` scopes the workload-token,
   credential-provider and Secrets Manager grants to the paired identity and provider. The downstream service checks
   the issued token's audience, scope, user `sub` and intermediary `act` claim.
 - **Hosted user consent:** set the Gateway's MCP version to `2025-11-25` or later. Register the portal's `/callback`
@@ -239,8 +239,7 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
 - **Catalog & library upgrades:** updating a provisioned starter product updates only its delivery pipeline; CodeCommit
   `Code.S3` runs only on initial repository creation, so team commits are never overwritten. Platform publishes new
   `@lz/agentcore-constructs` versions via `npm run publish:constructs`; teams bump `"@lz/agentcore-constructs"` in
-  `package.json`, run `npm install --package-lock-only`, and push to `main`. Starter products at v4 pin `0.4.3`,
-  which uses all configured isolated subnets for AgentCore Runtime and Code Interpreter.
+  `package.json`, run `npm install --package-lock-only`, and push to `main`. Starter products at v5 pin `0.5.0` and use the native CDK baseline subclasses.
 - **Rollback & disable/revoke:** re-run a prior pipeline execution or revert the commit on `main` to roll back. For
   immediate containment, remove or forbid the caller in the gateway's `PolicyEngine` (takes effect in ~1–3s) or rotate
   the P2 `ExchangeClientSecret` in Secrets Manager (`UpdateSecret` / redeploy).
@@ -251,8 +250,8 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
 - **Compliance & telemetry:** `lz-agentcore-security-changes` in each enabled account forwards AgentCore control-plane
   and Config-recorder CloudTrail mutations to `lz-alerts`. `lz-agentcore-guardrails` enforces VPC mode on Runtimes,
   Code Interpreters, and Browsers (blocking non-VPC AWS built-in tools) and restricts `bedrock:InvokeModel*` to
-  `APPROVED_BEDROCK_MODELS` (`config/agentcore.ts`). `@lz/agentcore-constructs` (`0.3.1`) also provides `AgentMemory`
-  (`memoryActorId` isolation, 7-day default expiry), `AgentCodeInterpreter` (VPC-isolated), `AgentGateway` adapters
+  `APPROVED_BEDROCK_MODELS` (`config/agentcore.ts`). `@lz/agentcore-constructs` also provides `AgentCoreMemoryBaseline`
+  (`memoryActorId` isolation, 7-day default expiry), `AgentCoreCodeInterpreterBaseline` (VPC-isolated), `AgentCoreGatewayBaseline` adapters
   for IAM-authenticated API Gateway REST APIs (`addApiGatewayTool`), OpenAPI schemas (`addOpenApiTool`), and remote MCP
   servers (`addMcpServerTarget`), cross-account `permitRoles` (with automatic scoped Gateway `ResourcePolicy` +
   `grantInvokeByArn`), and governed A2A supervisor-to-specialist delegation (`delegateToRuntime` + `acceptDelegation`
@@ -270,10 +269,14 @@ Set `homeNetwork` in [the landing zone config](config/landing-zone.ts) to add is
 Keep the existing subnets in order when adding new ones. For an additional Region, add a `regionalWorkloads` entry
 with the team, environment, Region, VPC CIDR, and one subnet per Availability Zone ID. The management stack
 `lz-regional-workload-baseline` provisions the regional CDK bootstrap and private network for that environment.
-AgentCore Runtime and Code Interpreter use all configured regional subnets and the shared Runtime security group.
+AgentCore Runtime and Code Interpreter use the shared Runtime security group. In CDK, set `availabilityMode` to
+`single-az` for the first platform subnet or `multi-az` for the first two. Multi-AZ requires two supported isolated
+subnets in the target account and Region. Omitting the setting with the platform VPC uses every configured subnet.
 CDK workloads that import the VPC with `accountVpc` should pass the account's Availability Zone names in the configured
 subnet order when using multiple subnets.
 
+Runtime-backed Service Catalog starters offer `AvailabilityMode` and default to `single-az`. For direct
+Dev deployment of a starter, pass `-c availabilityMode=multi-az` to CDK when the target has two supported subnets.
 Direct Dev deployments use `LZ_REGION` and the regional bootstrap. The home Region hosts the catalog, team pipelines,
 and AgentCore Config rules. Regional service rollouts, recovery, and application data replication have their own design
 and validation. [AgentCore supported Availability Zones](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-vpc.html#supported-availability-zones)

@@ -3,7 +3,7 @@ import * as apigw from 'aws-cdk-lib/aws-apigateway';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import { AgentGateway, AgentOAuthIdentity } from '../../../packages/agentcore-constructs/src';
+import { AgentCoreGatewayBaseline, AgentCoreIdentityBinding } from '../../../packages/agentcore-constructs/src';
 
 const account = process.env.LZ_TARGET_ACCOUNT;
 const region = process.env.LZ_REGION;
@@ -53,13 +53,13 @@ new cognito.CfnManagedLoginBranding(stack, 'LoginBranding', {
   useCognitoProvidedValues: true,
 });
 const issuer = `https://cognito-idp.${region}.amazonaws.com/${pool.userPoolId}`;
-const portalIdentity = new AgentOAuthIdentity(stack, 'PortalIdentity', {
+const portalIdentity = new AgentCoreIdentityBinding(stack, 'PortalIdentity', {
   providerName: `${name}-portal`,
   clientId: portalClient.userPoolClientId,
   clientSecret: portalClient.userPoolClientSecret,
   discoveryUrl: `${issuer}/.well-known/openid-configuration`,
 });
-const targetIdentity = new AgentOAuthIdentity(stack, 'TargetIdentity', {
+const targetIdentity = new AgentCoreIdentityBinding(stack, 'TargetIdentity', {
   providerName: `${name}-target`,
   clientId: tokenClient.userPoolClientId,
   clientSecret: tokenClient.userPoolClientSecret,
@@ -83,13 +83,13 @@ new cognito.CfnManagedLoginBranding(stack, 'FederationBranding', {
   clientId: federationClient.userPoolClientId,
   useCognitoProvidedValues: true,
 });
-const federationIdentity = new AgentOAuthIdentity(stack, 'FederationIdentity', {
+const federationIdentity = new AgentCoreIdentityBinding(stack, 'FederationIdentity', {
   providerName: `${name}-federation`,
   clientId: federationClient.userPoolClientId,
   clientSecret: federationClient.userPoolClientSecret,
   discoveryUrl: `${issuer}/.well-known/openid-configuration`,
 });
-const gateway = new AgentGateway(stack, 'Ingress', {
+const gateway = new AgentCoreGatewayBaseline(stack, 'Ingress', {
   gatewayName: name,
   protocol: 'mcp',
   mcpVersions: [agentcore.MCPProtocolVersion.MCP_2025_11_25],
@@ -108,11 +108,11 @@ const portalRole = new iam.Role(stack, 'PortalRole', {
     Portal: new iam.PolicyDocument({ statements: [
       new iam.PolicyStatement({
         actions: ['bedrock-agentcore:GetGateway', 'bedrock-agentcore:GetGatewayTarget', 'bedrock-agentcore:ListGatewayTargets'],
-        resources: [gateway.arn],
+        resources: [gateway.gatewayArn],
       }),
       new iam.PolicyStatement({
         actions: ['bedrock-agentcore:GetOauth2CredentialProvider', 'bedrock-agentcore:ListOauth2CredentialProviders'],
-        resources: [vaultArn, portalIdentity.providerArn, federationIdentity.providerArn],
+        resources: [vaultArn, portalIdentity.provider.credentialProviderArn, federationIdentity.provider.credentialProviderArn],
       }),
       new iam.PolicyStatement({
         actions: ['bedrock-agentcore:CompleteResourceTokenAuth', 'bedrock-agentcore:GetResourceOauth2Token', 'bedrock-agentcore:GetWorkloadAccessTokenForJWT'],
@@ -120,7 +120,7 @@ const portalRole = new iam.Role(stack, 'PortalRole', {
       }),
       new iam.PolicyStatement({
         actions: ['secretsmanager:GetSecretValue'],
-        resources: [portalIdentity.secretArnPattern, federationIdentity.secretArnPattern],
+        resources: [portalIdentity.provider.secretArnPattern, federationIdentity.provider.secretArnPattern],
         conditions: { StringEquals: { 'aws:ResourceTag/aws:secretsmanager:owningService': 'bedrock-agentcore-identity' } },
       }),
     ] }),
@@ -130,8 +130,8 @@ const portalRole = new iam.Role(stack, 'PortalRole', {
 const portal = new agentcore.CfnConsentPortal(stack, 'Portal', {
   name,
   executionRoleArn: portalRole.roleArn,
-  idpConfig: { credentialProviderArn: portalIdentity.providerArn, scopes: ['openid', scope.scopeName] },
-  sources: [{ type: 'agentcore-gateway', identifier: gateway.gateway.gatewayId }],
+  idpConfig: { credentialProviderArn: portalIdentity.provider.credentialProviderArn, scopes: ['openid', scope.scopeName] },
+  sources: [{ type: 'agentcore-gateway', identifier: gateway.gatewayId }],
 });
 
 const clientRole = new iam.Role(stack, 'TokenCaller', { assumedBy: new iam.AccountPrincipal(account) });
@@ -167,7 +167,7 @@ if (process.env.LZ_FEDERATION_CALLBACK_URL && process.env.LZ_CONSENT_CALLBACK_UR
         },
       },
     })),
-    credentialProvider: federationIdentity.asGatewayCredentialProvider({
+    credentialProvider: federationIdentity.provider.asGatewayCredentialProvider({
       grantType: 'AUTHORIZATION_CODE',
       defaultReturnUrl: `${origin}/connect/callback`,
       scopes: [scope.scopeName],
@@ -184,7 +184,7 @@ new CfnOutput(stack, 'CognitoDomain', { value: domain.baseUrl() });
 new CfnOutput(stack, 'PortalClientId', { value: portalClient.userPoolClientId });
 new CfnOutput(stack, 'TokenClientId', { value: tokenClient.userPoolClientId });
 new CfnOutput(stack, 'TokenCallerRoleArn', { value: clientRole.roleArn });
-new CfnOutput(stack, 'ProviderName', { value: targetIdentity.providerName });
-new CfnOutput(stack, 'WorkloadName', { value: targetIdentity.workloadIdentityName });
-new CfnOutput(stack, 'FederationCallbackUrl', { value: federationIdentity.callbackUrl! });
-new CfnOutput(stack, 'GatewayUrl', { value: gateway.url });
+new CfnOutput(stack, 'ProviderName', { value: targetIdentity.provider.oAuth2CredentialProviderName });
+new CfnOutput(stack, 'WorkloadName', { value: targetIdentity.workloadIdentity.workloadIdentityName });
+new CfnOutput(stack, 'FederationCallbackUrl', { value: federationIdentity.provider.callbackUrl! });
+new CfnOutput(stack, 'GatewayUrl', { value: gateway.gatewayUrl! });

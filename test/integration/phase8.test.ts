@@ -214,9 +214,9 @@ describe('phase 8: self-service catalog (deployed)', () => {
         [CATALOG_PRODUCTS.repository.name]: { RepositoryName: '', RepositoryDescription: '' },
         [CATALOG_PRODUCTS.pipeline.name]: pipelineParams,
         [CATALOG_PRODUCTS.governedMcp.name]: pipelineParams,
-        [CATALOG_PRODUCTS.userContextAgent.name]: pipelineParams,
-        [CATALOG_PRODUCTS.eventDrivenAgent.name]: pipelineParams,
-        [CATALOG_PRODUCTS.approvalAgent.name]: pipelineParams,
+        [CATALOG_PRODUCTS.userContextAgent.name]: { ...pipelineParams, AvailabilityMode: 'single-az' },
+        [CATALOG_PRODUCTS.eventDrivenAgent.name]: { ...pipelineParams, AvailabilityMode: 'single-az' },
+        [CATALOG_PRODUCTS.approvalAgent.name]: { ...pipelineParams, AvailabilityMode: 'single-az' },
       };
       for (const product of ProductViewSummaries!.filter((p) => p.Name! in expectedParameters)) {
         const { LaunchPathSummaries } = await sc.send(new ListLaunchPathsCommand({ ProductId: product.ProductId }));

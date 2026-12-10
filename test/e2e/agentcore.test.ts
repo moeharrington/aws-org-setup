@@ -82,10 +82,10 @@ import {
   A2A_CORRELATION_HEADER,
   A2A_HEADERS,
   A2A_HOP_HEADER,
-  AgentCodeInterpreter,
-  AgentGateway,
-  AgentMemory,
-  AgentRuntime,
+  AgentCoreCodeInterpreterBaseline,
+  AgentCoreGatewayBaseline,
+  AgentCoreMemoryBaseline,
+  AgentCoreRuntimeBaseline,
   INVOKE_AGENT,
   memoryActorId,
 } from '../../packages/agentcore-constructs/src';
@@ -569,8 +569,8 @@ describe(`Wave 1: Memory, VPC Code Interpreter, model allowlist, and API-GW / re
     const stack = new Stack(app, stackName, { env: { account, region } });
     iam.PermissionsBoundary.of(stack).apply(iam.ManagedPolicy.fromManagedPolicyName(stack, 'Boundary', 'lz-workload-boundary'));
 
-    const mem = new AgentMemory(stack, 'Mem', { memoryName: `w1_mem_${suffix}`, expirationDuration: Duration.days(7) });
-    const ci = new AgentCodeInterpreter(stack, 'Ci', { codeInterpreterName: `w1_ci_${suffix}` });
+    const mem = new AgentCoreMemoryBaseline(stack, 'Mem', { memoryName: `w1_mem_${suffix}`, expirationDuration: Duration.days(7) });
+    const ci = new AgentCoreCodeInterpreterBaseline(stack, 'Ci', { codeInterpreterName: `w1_ci_${suffix}` });
 
     const quoteFn = new cdkLambda.Function(stack, 'QuoteFn', {
       runtime: cdkLambda.Runtime.NODEJS_22_X,
@@ -612,31 +612,31 @@ describe(`Wave 1: Memory, VPC Code Interpreter, model allowlist, and API-GW / re
     mem.grantSessionAccess(clientRole);
     ci.grantUse(clientRole);
 
-    const upstreamGw = new AgentGateway(stack, 'UpstreamGw', { gatewayName: `w1-up-${suffix}`, protocol: 'mcp' });
+    const upstreamGw = new AgentCoreGatewayBaseline(stack, 'UpstreamGw', { gatewayName: `w1-up-${suffix}`, protocol: 'mcp' });
     upstreamGw.addApiGatewayTool('quotes', {
       restApi,
       toolFilters: [{ filterPath: '/quotes', methods: [agentcore.ApiGatewayHttpMethod.GET] }],
       toolOverrides: [{ path: '/quotes', method: agentcore.ApiGatewayHttpMethod.GET, name: 'get_quote', description: 'Get quote price' }],
     });
 
-    const remoteGw = new AgentGateway(stack, 'RemoteGw', { gatewayName: `w1-rem-${suffix}`, protocol: 'mcp' });
+    const remoteGw = new AgentCoreGatewayBaseline(stack, 'RemoteGw', { gatewayName: `w1-rem-${suffix}`, protocol: 'mcp' });
     upstreamGw.grantInvoke(clientRole);
     upstreamGw.grantInvoke(unpermittedRole);
     remoteGw.grantInvoke(clientRole);
     remoteGw.grantInvoke(unpermittedRole);
     const allowUpstream = upstreamGw.permitRoles('allow-callers', 'quotes', ['get_quote'], [clientRole, remoteGw.role]);
 
-    const remoteTarget = remoteGw.addMcpServerTarget('upstream', {
-      endpoint: upstreamGw.url,
-      gatewayArn: upstreamGw.gateway.gatewayArn,
+    const remoteTarget = remoteGw.addGovernedMcpServerTarget('upstream', {
+      endpoint: upstreamGw.gatewayUrl!,
+      gatewayArn: upstreamGw.gatewayArn,
     });
     remoteTarget.node.addDependency(allowUpstream);
     remoteGw.permitRoles('allow-client', 'upstream', ['quotes___get_quote'], [clientRole]);
 
-    new CfnOutput(stack, 'MemoryId', { value: mem.id });
-    new CfnOutput(stack, 'CodeInterpreterId', { value: ci.id });
-    new CfnOutput(stack, 'UpstreamUrl', { value: upstreamGw.url });
-    new CfnOutput(stack, 'RemoteUrl', { value: remoteGw.url });
+    new CfnOutput(stack, 'MemoryId', { value: mem.memoryId });
+    new CfnOutput(stack, 'CodeInterpreterId', { value: ci.codeInterpreterId });
+    new CfnOutput(stack, 'UpstreamUrl', { value: upstreamGw.gatewayUrl! });
+    new CfnOutput(stack, 'RemoteUrl', { value: remoteGw.gatewayUrl! });
     new CfnOutput(stack, 'RestApiUrl', { value: restApi.url });
     new CfnOutput(stack, 'ClientRoleArn', { value: clientRole.roleArn });
     new CfnOutput(stack, 'UnpermittedRoleArn', { value: unpermittedRole.roleArn });
@@ -707,7 +707,7 @@ describe(`Wave 1: Memory, VPC Code Interpreter, model allowlist, and API-GW / re
     assert.equal(allowedModel.status, 200);
   });
 
-  test('AgentCodeInterpreter executes bounded Python in VPC mode', async () => {
+  test('AgentCoreCodeInterpreterBaseline executes bounded Python in VPC mode', async () => {
     const dp = new BedrockAgentCoreClient({ region, credentials: client });
     const { sessionId } = await dp.send(new StartCodeInterpreterSessionCommand({ codeInterpreterIdentifier: w1.CodeInterpreterId }));
     try {
@@ -729,7 +729,7 @@ describe(`Wave 1: Memory, VPC Code Interpreter, model allowlist, and API-GW / re
     }
   });
 
-  test('AgentMemory enforces authenticated actorId isolation and withholds control-plane admin', async () => {
+  test('AgentCoreMemoryBaseline enforces authenticated actorId isolation and withholds control-plane admin', async () => {
     const dp = new BedrockAgentCoreClient({ region, credentials: client });
     const cp = new BedrockAgentCoreControlClient({ region, credentials: client });
     const actorA = memoryActorId('sub-alice-123');
@@ -978,7 +978,9 @@ describe(`P4 human-approval workflow (${ACCOUNT})`, () => {
       'APPROVED',
     );
     const execArgs = { requestId: pRace.requestId, orderId: 'ORD-RACE-1', amountCents: 3100, reason: 'race test' };
-    const raceSessions = await Promise.all(Array.from({ length: 5 }, () => mcp(outputs[P4].ToolsGatewayUrl, executor)));
+    // Establish sessions first so the concurrent requests exercise execution rather than MCP initialization.
+    const raceSessions = [];
+    for (let index = 0; index < 5; index++) raceSessions.push(await mcp(outputs[P4].ToolsGatewayUrl, executor));
     const raceOutcomes = await Promise.all(raceSessions.map((s) => s.callTool('executor___execute_refund', execArgs)));
     const successes = raceOutcomes.map(toolResult).filter(Boolean);
     assert.equal(successes.length, 1, `expected exactly 1 winner across 5 concurrent executions, got ${successes.length}`);
@@ -1091,7 +1093,7 @@ describe('Wave 3: Cross-account MCP tools (team-a-dev -> team-a-stg) & A2A super
         removalPolicy: RemovalPolicy.DESTROY,
       }),
     });
-    const stgGateway = new AgentGateway(stgStack, 'StgMcp', { gatewayName: `w3-stg-mcp-${suffix}`, protocol: 'mcp' });
+    const stgGateway = new AgentCoreGatewayBaseline(stgStack, 'StgMcp', { gatewayName: `w3-stg-mcp-${suffix}`, protocol: 'mcp' });
     stgGateway.addLambdaTool('catalog', {
       fn: partnerTool,
       tools: [
@@ -1109,8 +1111,8 @@ describe('Wave 3: Cross-account MCP tools (team-a-dev -> team-a-stg) & A2A super
     stgGateway.permitRoles('allow-dev-specialist', 'catalog', ['get_partner_catalog'], [
       `arn:aws:sts::${devAccount}:assumed-role/${specialistRoleName}`,
     ]);
-    new CfnOutput(stgStack, 'GatewayUrl', { value: stgGateway.url });
-    new CfnOutput(stgStack, 'GatewayArn', { value: stgGateway.arn });
+    new CfnOutput(stgStack, 'GatewayUrl', { value: stgGateway.gatewayUrl! });
+    new CfnOutput(stgStack, 'GatewayArn', { value: stgGateway.gatewayArn });
     stgOut = await deployFixtureStack(stgApp, stgStackName, stgCfn, stgAdmin, stgExecRoleArn);
 
     // 2. Build shared Python _bundle once and deploy Supervisor + Specialist Runtimes + HTTP mesh gateway in team-a-dev.
@@ -1199,27 +1201,27 @@ describe('Wave 3: Cross-account MCP tools (team-a-dev -> team-a-stg) & A2A super
     });
     iam.PermissionsBoundary.of(devStack).apply(iam.ManagedPolicy.fromManagedPolicyName(devStack, 'Boundary', 'lz-workload-boundary'));
 
-    const ingress = new AgentGateway(devStack, 'Ingress', { gatewayName: `w3-ing-${suffix}`, protocol: 'http' });
-    const specialists = new AgentGateway(devStack, 'Specialists', { gatewayName: `w3-spec-gw-${suffix}`, protocol: 'http' });
-    const specialist = new AgentRuntime(devStack, 'Specialist', {
+    const ingress = new AgentCoreGatewayBaseline(devStack, 'Ingress', { gatewayName: `w3-ing-${suffix}`, protocol: 'http' });
+    const specialists = new AgentCoreGatewayBaseline(devStack, 'Specialists', { gatewayName: `w3-spec-gw-${suffix}`, protocol: 'http' });
+    const specialist = new AgentCoreRuntimeBaseline(devStack, 'Specialist', {
       runtimeName: `w3_spec_${suffix}`,
       roleName: specialistRoleName,
       codePath: agentDir,
       acceptDelegation: { maxHops: 2, timeoutSeconds: 150 },
       environmentVariables: { AGENT_ROLE: 'specialist', CROSS_ACCOUNT_MCP_URL: stgOut.GatewayUrl },
     });
-    AgentGateway.grantInvokeByArn(specialist.role, stgOut.GatewayArn);
+    AgentCoreGatewayBaseline.grantInvokeByArn(specialist.role, stgOut.GatewayArn);
 
-    const supervisor = new AgentRuntime(devStack, 'Supervisor', {
+    const supervisor = new AgentCoreRuntimeBaseline(devStack, 'Supervisor', {
       runtimeName: `w3_sup_${suffix}`,
       codePath: agentDir,
       acceptDelegation: { maxHops: 2, timeoutSeconds: 150 },
-      environmentVariables: { AGENT_ROLE: 'supervisor', MESH_GATEWAY_URL: specialists.url },
+      environmentVariables: { AGENT_ROLE: 'supervisor', MESH_GATEWAY_URL: specialists.gatewayUrl! },
     });
 
     const callerRole = new iam.Role(devStack, 'CallerRole', { assumedBy: new iam.AccountPrincipal(devAccount) });
     const unpermittedCrossAcctRole = new iam.Role(devStack, 'UnpermittedCrossAcctRole', { assumedBy: new iam.AccountPrincipal(devAccount) });
-    AgentGateway.grantInvokeByArn(unpermittedCrossAcctRole, stgOut.GatewayArn);
+    AgentCoreGatewayBaseline.grantInvokeByArn(unpermittedCrossAcctRole, stgOut.GatewayArn);
 
     ingress.addRuntimeTarget('supervisor', supervisor, { allowedRequestHeaders: [...A2A_HEADERS] });
     ingress.grantInvoke(callerRole);
@@ -1227,12 +1229,12 @@ describe('Wave 3: Cross-account MCP tools (team-a-dev -> team-a-stg) & A2A super
     specialists.grantInvoke(callerRole);
     specialists.delegateToRuntime('specialist', specialist, [supervisor], { maxHops: 2, timeoutSeconds: 150 });
 
-    new CfnOutput(devStack, 'IngressUrl', { value: ingress.url });
-    new CfnOutput(devStack, 'SpecialistsUrl', { value: specialists.url });
+    new CfnOutput(devStack, 'IngressUrl', { value: ingress.gatewayUrl! });
+    new CfnOutput(devStack, 'SpecialistsUrl', { value: specialists.gatewayUrl! });
     new CfnOutput(devStack, 'CallerRoleArn', { value: callerRole.roleArn });
     new CfnOutput(devStack, 'UnpermittedCrossAcctRoleArn', { value: unpermittedCrossAcctRole.roleArn });
-    new CfnOutput(devStack, 'SupervisorRuntimeArn', { value: supervisor.arn });
-    new CfnOutput(devStack, 'SpecialistRuntimeArn', { value: specialist.arn });
+    new CfnOutput(devStack, 'SupervisorRuntimeArn', { value: supervisor.agentRuntimeArn });
+    new CfnOutput(devStack, 'SpecialistRuntimeArn', { value: specialist.agentRuntimeArn });
 
     devOut = await deployFixtureStack(devApp, devStackName, devCfn, admin, devExecRoleArn);
     caller = await assumeRole({ RoleArn: devOut.CallerRoleArn, RoleSessionName: 'agentcore-e2e-w3-caller' }, admin);

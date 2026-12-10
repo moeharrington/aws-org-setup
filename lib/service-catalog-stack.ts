@@ -58,32 +58,32 @@ export const CATALOG_PRODUCTS = {
   },
   governedMcp: {
     name: 'lz-governed-mcp',
-    version: 'v4',
-    previousVersions: ['v1', 'v2', 'v3'],
+    version: 'v5',
+    previousVersions: ['v1', 'v2', 'v3', 'v4'],
     description:
       'AgentCore P1 starter (Governed MCP service): seeds a retained repository consuming @lz/agentcore-constructs from ' +
       'CodeArtifact and wires a validated Dev/Stg/Prd pipeline.',
   },
   userContextAgent: {
     name: 'lz-user-context-agent',
-    version: 'v4',
-    previousVersions: ['v1', 'v2', 'v3'],
+    version: 'v5',
+    previousVersions: ['v1', 'v2', 'v3', 'v4'],
     description:
       'AgentCore P2 starter (Interactive user-context agent): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   eventDrivenAgent: {
     name: 'lz-event-driven-agent',
-    version: 'v4',
-    previousVersions: ['v1', 'v2', 'v3'],
+    version: 'v5',
+    previousVersions: ['v1', 'v2', 'v3', 'v4'],
     description:
       'AgentCore P3 starter (Event-driven agent with DLQ & idempotency): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   approvalAgent: {
     name: 'lz-approval-agent',
-    version: 'v4',
-    previousVersions: ['v1', 'v2', 'v3'],
+    version: 'v5',
+    previousVersions: ['v1', 'v2', 'v3', 'v4'],
     description:
       'AgentCore P4 starter (Human-approval workflow): seeds a retained repository with separated proposal, Cognito approver ' +
       'decision, and single-use ACID executor on @lz/agentcore-constructs, plus a ZIP-packaging Dev/Stg/Prd pipeline.',
@@ -236,7 +236,7 @@ export class ServiceCatalogStack extends Stack {
       const previousVersions = definition.previousVersions.map((version) => {
         const previous = history.versionFromSnapshot(version);
         const wasCurrentVersion =
-          (productStack instanceof AgentCoreStarterProduct && ['v2', 'v3'].includes(version)) ||
+          (productStack instanceof AgentCoreStarterProduct && ['v2', 'v3', 'v4'].includes(version)) ||
           ((key === 'containerPipeline' || key === 'vpcEndpoint') && version === 'v1');
         if (!wasCurrentVersion) return previous;
 
