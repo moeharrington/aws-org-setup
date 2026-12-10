@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { DockerImage, Lazy, Stack } from 'aws-cdk-lib';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as ecr from 'aws-cdk-lib/aws-ecr';
+import * as ecr_assets from 'aws-cdk-lib/aws-ecr-assets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
 import { accountRuntimeSecurityGroup, accountVpc } from './account-vpc';
@@ -25,10 +27,17 @@ export const RUNTIME_INVOKE_ACTIONS = [
   'bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStreamForUser',
 ];
 
-export interface AgentRuntimeProps {
+export interface AgentRuntimeContainerArtifact {
+  /** Docker context for an ARM64 image built and published by CDK. */
+  readonly directory?: string;
+  /** Repository for an explicitly supplied existing image (`cdk-lz-container-assets-<account>-<region>` by default). */
+  readonly repository?: ecr.IRepository;
+  /** Tag or digest for referencing an existing image. Specify either this or a Docker context. */
+  readonly tagOrDigest?: string;
+}
+
+interface AgentRuntimeBaseProps {
   readonly runtimeName: string;
-  /** Directory with `main.py` (the entrypoint), any other `.py` modules and `requirements.txt`. */
-  readonly codePath: string;
   /** Optional explicit IAM execution role name (useful when cross-account gateways permit this Runtime's role ARN). */
   readonly roleName?: string;
   /** @default the account VPC */
@@ -42,9 +51,23 @@ export interface AgentRuntimeProps {
   readonly acceptDelegation?: boolean | A2ADelegationBudget;
 }
 
+export type AgentRuntimeProps = AgentRuntimeBaseProps & (
+  | {
+      /** Directory with `main.py`, any other `.py` modules and `requirements.txt` for ZIP packaging. */
+      readonly codePath: string;
+      readonly container?: never;
+    }
+  | {
+      readonly codePath?: never;
+      /** ARM64 ECR image. Requires `ecr.api`, `ecr.dkr` and S3 VPC endpoints. */
+      readonly container: AgentRuntimeContainerArtifact;
+    }
+);
+
 /**
- * A Python agent Runtime in VPC mode on the account VPC's isolated subnets. Its resource policy denies invocation to
- * everyone except the gateways passed to `allowGateway`, so it can only be reached through a gateway.
+ * An agent Runtime in VPC mode on the account VPC's isolated subnets (supporting both Python 3.13 ZIP bundles and
+ * opt-in ARM64 ECR container images). Its resource policy denies invocation to everyone except the gateways passed to
+ * `allowGateway`, so it can only be reached through a gateway.
  */
 export class AgentRuntime extends Construct {
   readonly runtime: agentcore.Runtime;
@@ -54,6 +77,9 @@ export class AgentRuntime extends Construct {
   constructor(scope: Construct, id: string, props: AgentRuntimeProps) {
     super(scope, id);
     const { account, region } = Stack.of(this);
+    if (Boolean(props.codePath) === Boolean(props.container)) {
+      throw new Error(`${this.node.path}: specify exactly one of codePath (ZIP) or container (ECR image)`);
+    }
     this.envVars = { ...(props.environmentVariables ?? {}) };
     const allowlisted = new Set(props.allowlistedHeaders ?? []);
     if (props.acceptDelegation) {
@@ -65,20 +91,45 @@ export class AgentRuntime extends Construct {
       this.envVars.A2A_TIMEOUT_SECONDS ??= String(budget.timeoutSeconds);
     }
 
-    // Pipeline builds pre-package `codePath/_bundle` once and promote those exact bytes across stages.
-    const prebuilt = join(props.codePath, '_bundle');
-    const agentRuntimeArtifact = existsSync(prebuilt)
-      ? agentcore.AgentRuntimeArtifact.fromCodeAsset({
-          path: prebuilt,
-          runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
-          entrypoint: ['main.py'],
-        })
-      : agentcore.AgentRuntimeArtifact.fromCodeAsset({
-          path: props.codePath,
-          runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
-          entrypoint: ['main.py'],
-          bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(props.codePath, dir) } },
+    let ecrPullRepository: ecr.IRepository | undefined;
+    let agentRuntimeArtifact: agentcore.AgentRuntimeArtifact;
+    if (props.container) {
+      const { directory, repository, tagOrDigest: ref } = props.container;
+      if (directory) {
+        agentRuntimeArtifact = agentcore.AgentRuntimeArtifact.fromAsset(directory, {
+          platform: ecr_assets.Platform.LINUX_ARM64,
         });
+      } else if (ref) {
+        const repo =
+          repository ??
+          ecr.Repository.fromRepositoryName(this, 'ContainerAssetsRepo', `cdk-lz-container-assets-${account}-${region}`);
+        if (ref.startsWith('sha256:')) {
+          if (!/^sha256:[0-9a-f]{64}$/.test(ref)) throw new Error(`${this.node.path}: invalid image digest '${ref}'`);
+          agentRuntimeArtifact = agentcore.AgentRuntimeArtifact.fromImageUri(repo.repositoryUriForDigest(ref));
+          ecrPullRepository = repo;
+        } else {
+          agentRuntimeArtifact = agentcore.AgentRuntimeArtifact.fromEcrRepository(repo, ref);
+        }
+      } else {
+        throw new Error(`${this.node.path}: container requires a directory or tagOrDigest`);
+      }
+    } else {
+      // Pipeline builds pre-package `codePath/_bundle` once and promote those exact bytes across stages.
+      const codePath = props.codePath;
+      const prebuilt = join(codePath, '_bundle');
+      agentRuntimeArtifact = existsSync(prebuilt)
+        ? agentcore.AgentRuntimeArtifact.fromCodeAsset({
+            path: prebuilt,
+            runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
+            entrypoint: ['main.py'],
+          })
+        : agentcore.AgentRuntimeArtifact.fromCodeAsset({
+            path: codePath,
+            runtime: agentcore.AgentCoreRuntime.PYTHON_3_13,
+            entrypoint: ['main.py'],
+            bundling: { image: DockerImage.fromRegistry('unused'), local: { tryBundle: (dir) => pythonBundle(codePath, dir) } },
+          });
+    }
     this.runtime = new agentcore.Runtime(this, 'Runtime', {
       runtimeName: props.runtimeName,
       agentRuntimeArtifact,
@@ -90,6 +141,11 @@ export class AgentRuntime extends Construct {
       environmentVariables: this.envVars,
       requestHeaderConfiguration: allowlisted.size > 0 ? { allowlistedHeaders: [...allowlisted] } : undefined,
     });
+    if (props.container) {
+      ecrPullRepository?.grantPull(this.runtime.role);
+      const defaultPolicy = this.runtime.role.node.tryFindChild('DefaultPolicy');
+      if (defaultPolicy) this.runtime.node.defaultChild!.node.addDependency(defaultPolicy);
+    }
     if (props.roleName) {
       (this.runtime.role.node.defaultChild as iam.CfnRole).roleName = props.roleName;
     }

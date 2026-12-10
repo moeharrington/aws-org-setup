@@ -2,22 +2,28 @@
 // Deployed behavior is covered by the live suites in test/integration, test/e2e and the verify:agentcore:* commands.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
-import { App } from 'aws-cdk-lib';
+import { App, DefaultStackSynthesizer, Stack } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { parse as parseYaml } from 'yaml';
 import { agentCoreConfig } from '../../config/agentcore';
 import { CDK_QUALIFIER, accountAssignments, landingZoneConfig } from '../../config/landing-zone';
 import { CHECKS } from '../../lib/agentcore-evaluator/handler';
-import { AGENTCORE_DEPLOY_BUILDSPEC, AGENTCORE_ZIP_PACKAGE_BUILDSPEC } from '../../lib/catalog/pipeline-product';
+import {
+  AGENTCORE_CONTAINER_DEPLOY_BUILDSPEC,
+  AGENTCORE_DEPLOY_BUILDSPEC,
+  AGENTCORE_ZIP_PACKAGE_BUILDSPEC,
+} from '../../lib/catalog/pipeline-product';
 import { PERMISSION_SETS } from '../../lib/identity-center-stack';
 import { buildLandingZone } from '../../lib/landing-zone';
 import { CATALOG_PRODUCTS, PRODUCT_SNAPSHOT_DIRECTORY } from '../../lib/service-catalog-stack';
 import { CICD_ONLY_PERMISSION_SETS } from '../../lib/service-control-policies-stack';
 import { CDK_BOOTSTRAP_TEMPLATE_PATH } from '../../lib/workload-baseline-stack';
+import { AgentRuntime } from '../../packages/agentcore-constructs/src';
 
 // Same feature flags and bootstrap qualifier as `cdk synth`.
 const { context } = JSON.parse(readFileSync('cdk.json', 'utf8'));
@@ -156,6 +162,21 @@ test('locked catalog product versions have snapshots without synthesis metadata'
   }
 });
 
+test('released product templates retain their original catalog URLs when moved into history', () => {
+  const products = new Map(resources('serviceCatalog', 'AWS::ServiceCatalog::CloudFormationProduct')
+    .map(product => [product.Properties.Name, product.Properties.ProvisioningArtifactParameters]));
+  for (const profile of ['governedMcp', 'userContextAgent', 'eventDrivenAgent', 'approvalAgent', 'containerPipeline'] as const) {
+    const previous = profile === 'containerPipeline' ? 'v1' : 'v2';
+    const stack = stacks.serviceCatalog.productStacks[profile];
+    const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY)
+      .find(file => file.endsWith(`.${stack.artifactId}.${previous}.product.template.json`))!;
+    const hash = createHash('sha256').update(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot))).digest('hex');
+    const artifacts = products.get(CATALOG_PRODUCTS[profile].name);
+    const artifact = artifacts.find((candidate: { Name: string }) => candidate.Name === previous);
+    assert.match(JSON.stringify(artifact.Info.LoadTemplateFromURL), new RegExp(`/${hash}\\.json`), profile);
+  }
+});
+
 test('AgentCore Package and Deploy buildspecs block non-compliant templates and tampered artifacts', () => {
   const [, cdkJsonCheck, , , templateCheck, manifestWrite] = AGENTCORE_ZIP_PACKAGE_BUILDSPEC.phases.build.commands;
   const [manifestVerify] = AGENTCORE_DEPLOY_BUILDSPEC.phases.build.commands;
@@ -193,5 +214,50 @@ test('AgentCore Package and Deploy buildspecs block non-compliant templates and 
     assert.notEqual(sh(manifestVerify, dir, { COMMIT_ID: 'abc123' }).status, 0, 'tampered bundle must fail deploy');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('only container deploy projects enable Docker and deploy the validated CDK assembly', () => {
+  for (const profile of Object.keys(CATALOG_PRODUCTS) as (keyof typeof CATALOG_PRODUCTS)[]) {
+    const stack = stacks.serviceCatalog.productStacks[profile];
+    const suffix = `.${stack.artifactId}.${CATALOG_PRODUCTS[profile].version}.product.template.json`;
+    const snapshot = readdirSync(PRODUCT_SNAPSHOT_DIRECTORY).find(file => file.endsWith(suffix))!;
+    const template = Template.fromString(readFileSync(join(PRODUCT_SNAPSHOT_DIRECTORY, snapshot), 'utf8'));
+    const projects = Object.values(template.findResources('AWS::CodeBuild::Project'));
+    const privileged = projects.filter(project => project.Properties.Environment.PrivilegedMode === true);
+    if (profile === 'containerPipeline') {
+      assert.deepEqual(Object.keys(template.findResources('AWS::CodeBuild::Project')).filter(key => key.startsWith('Deploy')),
+        ['DeployDevProject', 'DeployStgProject', 'DeployPrdProject']);
+      assert.equal(privileged.length, 3);
+      for (const project of privileged) {
+        assert.match(JSON.stringify(project.Properties.Name), /-deploy-(dev|stg|prd)/);
+        assert.deepEqual(parseYaml(project.Properties.Source.BuildSpec), AGENTCORE_CONTAINER_DEPLOY_BUILDSPEC);
+      }
+      const pipeline = template.findResources('AWS::CodePipeline::Pipeline').Pipeline;
+      assert.equal(pipeline.Properties.Stages.some((stage: { Name?: string }) => stage.Name === 'Package'), false);
+    } else {
+      assert.equal(privileged.length, 0, profile);
+    }
+  }
+});
+
+test('AgentCore builds the declared Docker context even if the old pipeline variable is set', () => {
+  const legacy = process.env.LZ_AGENT_IMAGE_DIGEST;
+  process.env.LZ_AGENT_IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
+  try {
+    const stack = new Stack(new App({ context }), 'ContainerContext', {
+      env: { account: '111111111111', region: 'us-east-1' },
+      synthesizer: new DefaultStackSynthesizer({ qualifier: CDK_QUALIFIER }),
+    });
+    new AgentRuntime(stack, 'Agent', {
+      runtimeName: 'container_context',
+      container: { directory: join(__dirname, '..', 'e2e', 'fixtures', 'agentcore-container') },
+    });
+    const [runtime] = Object.values(Template.fromStack(stack).findResources('AWS::BedrockAgentCore::Runtime'));
+    const uri = runtime.Properties.AgentRuntimeArtifact.ContainerConfiguration.ContainerUri;
+    assert.match(JSON.stringify(uri), /cdk-lz-container-assets-111111111111-us-east-1:[a-f0-9]{64}/);
+  } finally {
+    if (legacy === undefined) delete process.env.LZ_AGENT_IMAGE_DIGEST;
+    else process.env.LZ_AGENT_IMAGE_DIGEST = legacy;
   }
 });

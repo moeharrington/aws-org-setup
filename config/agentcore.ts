@@ -19,6 +19,9 @@ export interface AgentCoreConfig {
 /** Default approved Bedrock inference-profile / model IDs for AgentCore-enabled accounts. */
 export const APPROVED_BEDROCK_MODELS = ['us.amazon.nova-lite-v1:0'] as const;
 
+/** Versioned seed directory shared by the starter builder and catalog product templates. */
+export const AGENTCORE_STARTER_RELEASE = 'v2';
+
 export const agentCoreConfig: AgentCoreConfig = {
   teams: [{ name: 'team-a', environments: ['dev', 'stg', 'prd'] }],
   approvedModels: APPROVED_BEDROCK_MODELS,

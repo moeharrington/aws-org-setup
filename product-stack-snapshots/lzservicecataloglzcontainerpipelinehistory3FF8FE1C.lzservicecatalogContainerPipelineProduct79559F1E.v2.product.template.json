@@ -1,0 +1,1821 @@
+{
+  "Parameters": {
+    "RepositoryName": {
+      "Type": "String",
+      "AllowedPattern": "^[a-z][a-z0-9-]{1,62}$",
+      "ConstraintDescription": "2-63 characters: lowercase letters, digits and hyphens, starting with a letter",
+      "Description": "Existing repository in this account with a CDK app that declares Docker image assets; also the pipeline name"
+    },
+    "BranchName": {
+      "Type": "String",
+      "Default": "main",
+      "AllowedPattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$",
+      "Description": "Pushes to this branch start the pipeline"
+    },
+    "PreDeployChecksBuildspec": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^[A-Za-z0-9._/-]+[.]ya?ml$",
+      "Description": "Optional buildspec path in the repository for PreDeployChecks (e.g. checks/pre-deploy-checks.yml); empty skips the stage"
+    },
+    "PostDevChecksBuildspec": {
+      "Type": "String",
+      "Default": "",
+      "AllowedPattern": "^$|^[A-Za-z0-9._/-]+[.]ya?ml$",
+      "Description": "Optional buildspec path in the repository for PostDevChecks (e.g. checks/post-dev-checks.yml); empty skips the stage"
+    }
+  },
+  "Resources": {
+    "BuildLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {
+          "Fn::Join": [
+            "",
+            [
+              "/lz/pipelines/",
+              {
+                "Ref": "RepositoryName"
+              }
+            ]
+          ]
+        },
+        "RetentionInDays": 7
+      },
+      "UpdateReplacePolicy": "Delete",
+      "DeletionPolicy": "Delete"
+    },
+    "ChecksRole85EFFAEF": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "codebuild.amazonaws.com"
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "Description": "Pipeline checks: build logs and source artifacts only",
+        "PermissionsBoundary": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":iam::",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":policy/lz-workload-boundary"
+            ]
+          ]
+        }
+      }
+    },
+    "ChecksRoleDefaultPolicyFF5AF755": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "s3:GetObject",
+                "s3:GetObjectVersion"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":s3:::",
+                    {
+                      "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+                    },
+                    "/*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
+            },
+            {
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "BuildLogs",
+                  "Arn"
+                ]
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "PolicyName": "ChecksRoleDefaultPolicyFF5AF755",
+        "Roles": [
+          {
+            "Ref": "ChecksRole85EFFAEF"
+          }
+        ]
+      }
+    },
+    "PreDeployChecksProject": {
+      "Type": "AWS::CodeBuild::Project",
+      "Properties": {
+        "Artifacts": {
+          "Type": "CODEPIPELINE"
+        },
+        "Environment": {
+          "ComputeType": "BUILD_GENERAL1_SMALL",
+          "EnvironmentVariables": [
+            {
+              "Name": "LZ_STAGE",
+              "Type": "PLAINTEXT",
+              "Value": "pre-deploy-checks"
+            }
+          ],
+          "Image": "aws/codebuild/amazonlinux-aarch64-standard:3.0",
+          "Type": "ARM_CONTAINER"
+        },
+        "LogsConfig": {
+          "CloudWatchLogs": {
+            "GroupName": {
+              "Ref": "BuildLogs"
+            },
+            "Status": "ENABLED",
+            "StreamName": "pre-deploy-checks"
+          }
+        },
+        "Name": {
+          "Fn::Join": [
+            "",
+            [
+              {
+                "Ref": "RepositoryName"
+              },
+              "-pre-deploy-checks"
+            ]
+          ]
+        },
+        "ServiceRole": {
+          "Fn::GetAtt": [
+            "ChecksRole85EFFAEF",
+            "Arn"
+          ]
+        },
+        "Source": {
+          "BuildSpec": {
+            "Ref": "PreDeployChecksBuildspec"
+          },
+          "Type": "CODEPIPELINE"
+        },
+        "TimeoutInMinutes": 30
+      },
+      "Condition": "HasPreDeployChecks"
+    },
+    "PostDevChecksProject": {
+      "Type": "AWS::CodeBuild::Project",
+      "Properties": {
+        "Artifacts": {
+          "Type": "CODEPIPELINE"
+        },
+        "Environment": {
+          "ComputeType": "BUILD_GENERAL1_SMALL",
+          "EnvironmentVariables": [
+            {
+              "Name": "LZ_STAGE",
+              "Type": "PLAINTEXT",
+              "Value": "post-dev-checks"
+            }
+          ],
+          "Image": "aws/codebuild/amazonlinux-aarch64-standard:3.0",
+          "Type": "ARM_CONTAINER"
+        },
+        "LogsConfig": {
+          "CloudWatchLogs": {
+            "GroupName": {
+              "Ref": "BuildLogs"
+            },
+            "Status": "ENABLED",
+            "StreamName": "post-dev-checks"
+          }
+        },
+        "Name": {
+          "Fn::Join": [
+            "",
+            [
+              {
+                "Ref": "RepositoryName"
+              },
+              "-post-dev-checks"
+            ]
+          ]
+        },
+        "ServiceRole": {
+          "Fn::GetAtt": [
+            "ChecksRole85EFFAEF",
+            "Arn"
+          ]
+        },
+        "Source": {
+          "BuildSpec": {
+            "Ref": "PostDevChecksBuildspec"
+          },
+          "Type": "CODEPIPELINE"
+        },
+        "TimeoutInMinutes": 30
+      },
+      "Condition": "HasPostDevChecks"
+    },
+    "DeployDevRole17DFD2F4": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "codebuild.amazonaws.com"
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "Description": "Pipeline dev deployment: only the CDK roles of the dev account",
+        "PermissionsBoundary": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":iam::",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":policy/lz-workload-boundary"
+            ]
+          ]
+        }
+      }
+    },
+    "DeployDevRoleDefaultPolicyF87B1391": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "s3:GetObject",
+                "s3:GetObjectVersion"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":s3:::",
+                    {
+                      "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+                    },
+                    "/*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
+            },
+            {
+              "Action": [
+                "sts:AssumeRole",
+                "sts:TagSession"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":iam::{{resolve:ssm:/lz/accounts/dev}}:role/cdk-lz-*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "BuildLogs",
+                  "Arn"
+                ]
+              }
+            },
+            {
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":logs:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":",
+                      {
+                        "Ref": "AWS::AccountId"
+                      },
+                      ":log-group:/aws/codebuild/",
+                      {
+                        "Ref": "DeployDevProject"
+                      },
+                      ":*"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":logs:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":",
+                      {
+                        "Ref": "AWS::AccountId"
+                      },
+                      ":log-group:/aws/codebuild/",
+                      {
+                        "Ref": "DeployDevProject"
+                      }
+                    ]
+                  ]
+                }
+              ]
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "PolicyName": "DeployDevRoleDefaultPolicyF87B1391",
+        "Roles": [
+          {
+            "Ref": "DeployDevRole17DFD2F4"
+          }
+        ]
+      }
+    },
+    "DeployDevProject": {
+      "Type": "AWS::CodeBuild::Project",
+      "Properties": {
+        "Artifacts": {
+          "Type": "CODEPIPELINE"
+        },
+        "Cache": {
+          "Type": "NO_CACHE"
+        },
+        "EncryptionKey": "alias/aws/s3",
+        "Environment": {
+          "ComputeType": "BUILD_GENERAL1_SMALL",
+          "EnvironmentVariables": [
+            {
+              "Name": "LZ_STAGE",
+              "Type": "PLAINTEXT",
+              "Value": "dev"
+            },
+            {
+              "Name": "LZ_TARGET_ACCOUNT",
+              "Type": "PLAINTEXT",
+              "Value": "{{resolve:ssm:/lz/accounts/dev}}"
+            },
+            {
+              "Name": "LZ_REGION",
+              "Type": "PLAINTEXT",
+              "Value": {
+                "Ref": "AWS::Region"
+              }
+            }
+          ],
+          "Image": "aws/codebuild/amazonlinux-aarch64-standard:3.0",
+          "ImagePullCredentialsType": "CODEBUILD",
+          "PrivilegedMode": true,
+          "Type": "ARM_CONTAINER"
+        },
+        "LogsConfig": {
+          "CloudWatchLogs": {
+            "GroupName": {
+              "Ref": "BuildLogs"
+            },
+            "Status": "ENABLED",
+            "StreamName": "deploy-dev"
+          }
+        },
+        "Name": {
+          "Fn::Join": [
+            "",
+            [
+              {
+                "Ref": "RepositoryName"
+              },
+              "-deploy-dev"
+            ]
+          ]
+        },
+        "ServiceRole": {
+          "Fn::GetAtt": [
+            "DeployDevRole17DFD2F4",
+            "Arn"
+          ]
+        },
+        "Source": {
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - npm run typecheck\n      - node -e \"const c=JSON.parse(require('fs').readFileSync('cdk.json','utf8')).context||{};if(c['@aws-cdk/core:bootstrapQualifier']!=='lz'||c['@aws-cdk/core:permissionsBoundary']?.name!=='lz-workload-boundary')throw new Error('cdk.json must keep qualifier lz and boundary lz-workload-boundary');\"\n      - rm -rf cdk.out\n      - npx cdk synth --quiet\n      - node -e \"const fs=require('fs'),vpcTypes=new Set(['AWS::BedrockAgentCore::Runtime','AWS::BedrockAgentCore::CodeInterpreterCustom','AWS::BedrockAgentCore::BrowserCustom']);for(const f of fs.readdirSync('cdk.out').filter(n=>n.endsWith('.template.json'))){const r=Object.values(JSON.parse(fs.readFileSync('cdk.out/'+f,'utf8')).Resources||{});for(const x of r){if(x.Type==='AWS::EC2::VPC')throw new Error('Workloads must use accountVpc(), not create VPCs');if(vpcTypes.has(x.Type)&&x.Properties?.NetworkConfiguration?.NetworkMode!=='VPC')throw new Error(x.Type+' must use VPC mode');if(x.Type==='AWS::BedrockAgentCore::Gateway'&&!x.Properties?.PolicyEngineConfiguration)throw new Error('Gateways must attach a PolicyEngine');}}\"\n      - npx cdk deploy --app cdk.out --all --require-approval never --progress events\n",
+          "Type": "CODEPIPELINE"
+        },
+        "TimeoutInMinutes": 30
+      }
+    },
+    "DeployStgRoleC2C57899": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "codebuild.amazonaws.com"
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "Description": "Pipeline stg deployment: only the CDK roles of the stg account",
+        "PermissionsBoundary": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":iam::",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":policy/lz-workload-boundary"
+            ]
+          ]
+        }
+      }
+    },
+    "DeployStgRoleDefaultPolicy92B6D752": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "s3:GetObject",
+                "s3:GetObjectVersion"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":s3:::",
+                    {
+                      "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+                    },
+                    "/*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
+            },
+            {
+              "Action": [
+                "sts:AssumeRole",
+                "sts:TagSession"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":iam::{{resolve:ssm:/lz/accounts/stg}}:role/cdk-lz-*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "BuildLogs",
+                  "Arn"
+                ]
+              }
+            },
+            {
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":logs:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":",
+                      {
+                        "Ref": "AWS::AccountId"
+                      },
+                      ":log-group:/aws/codebuild/",
+                      {
+                        "Ref": "DeployStgProject"
+                      },
+                      ":*"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":logs:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":",
+                      {
+                        "Ref": "AWS::AccountId"
+                      },
+                      ":log-group:/aws/codebuild/",
+                      {
+                        "Ref": "DeployStgProject"
+                      }
+                    ]
+                  ]
+                }
+              ]
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "PolicyName": "DeployStgRoleDefaultPolicy92B6D752",
+        "Roles": [
+          {
+            "Ref": "DeployStgRoleC2C57899"
+          }
+        ]
+      }
+    },
+    "DeployStgProject": {
+      "Type": "AWS::CodeBuild::Project",
+      "Properties": {
+        "Artifacts": {
+          "Type": "CODEPIPELINE"
+        },
+        "Cache": {
+          "Type": "NO_CACHE"
+        },
+        "EncryptionKey": "alias/aws/s3",
+        "Environment": {
+          "ComputeType": "BUILD_GENERAL1_SMALL",
+          "EnvironmentVariables": [
+            {
+              "Name": "LZ_STAGE",
+              "Type": "PLAINTEXT",
+              "Value": "stg"
+            },
+            {
+              "Name": "LZ_TARGET_ACCOUNT",
+              "Type": "PLAINTEXT",
+              "Value": "{{resolve:ssm:/lz/accounts/stg}}"
+            },
+            {
+              "Name": "LZ_REGION",
+              "Type": "PLAINTEXT",
+              "Value": {
+                "Ref": "AWS::Region"
+              }
+            }
+          ],
+          "Image": "aws/codebuild/amazonlinux-aarch64-standard:3.0",
+          "ImagePullCredentialsType": "CODEBUILD",
+          "PrivilegedMode": true,
+          "Type": "ARM_CONTAINER"
+        },
+        "LogsConfig": {
+          "CloudWatchLogs": {
+            "GroupName": {
+              "Ref": "BuildLogs"
+            },
+            "Status": "ENABLED",
+            "StreamName": "deploy-stg"
+          }
+        },
+        "Name": {
+          "Fn::Join": [
+            "",
+            [
+              {
+                "Ref": "RepositoryName"
+              },
+              "-deploy-stg"
+            ]
+          ]
+        },
+        "ServiceRole": {
+          "Fn::GetAtt": [
+            "DeployStgRoleC2C57899",
+            "Arn"
+          ]
+        },
+        "Source": {
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - npm run typecheck\n      - node -e \"const c=JSON.parse(require('fs').readFileSync('cdk.json','utf8')).context||{};if(c['@aws-cdk/core:bootstrapQualifier']!=='lz'||c['@aws-cdk/core:permissionsBoundary']?.name!=='lz-workload-boundary')throw new Error('cdk.json must keep qualifier lz and boundary lz-workload-boundary');\"\n      - rm -rf cdk.out\n      - npx cdk synth --quiet\n      - node -e \"const fs=require('fs'),vpcTypes=new Set(['AWS::BedrockAgentCore::Runtime','AWS::BedrockAgentCore::CodeInterpreterCustom','AWS::BedrockAgentCore::BrowserCustom']);for(const f of fs.readdirSync('cdk.out').filter(n=>n.endsWith('.template.json'))){const r=Object.values(JSON.parse(fs.readFileSync('cdk.out/'+f,'utf8')).Resources||{});for(const x of r){if(x.Type==='AWS::EC2::VPC')throw new Error('Workloads must use accountVpc(), not create VPCs');if(vpcTypes.has(x.Type)&&x.Properties?.NetworkConfiguration?.NetworkMode!=='VPC')throw new Error(x.Type+' must use VPC mode');if(x.Type==='AWS::BedrockAgentCore::Gateway'&&!x.Properties?.PolicyEngineConfiguration)throw new Error('Gateways must attach a PolicyEngine');}}\"\n      - npx cdk deploy --app cdk.out --all --require-approval never --progress events\n",
+          "Type": "CODEPIPELINE"
+        },
+        "TimeoutInMinutes": 30
+      }
+    },
+    "DeployPrdRole1EDE953B": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "codebuild.amazonaws.com"
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "Description": "Pipeline prd deployment: only the CDK roles of the prd account",
+        "PermissionsBoundary": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":iam::",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":policy/lz-workload-boundary"
+            ]
+          ]
+        }
+      }
+    },
+    "DeployPrdRoleDefaultPolicy2D798C14": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": [
+                "s3:GetObject",
+                "s3:GetObjectVersion"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":s3:::",
+                    {
+                      "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+                    },
+                    "/*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "codeartifact:GetAuthorizationToken",
+                "codeartifact:GetRepositoryEndpoint",
+                "codeartifact:ReadFromRepository"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:domain/lz"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":codeartifact:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":537184156408:repository/lz/packages"
+                    ]
+                  ]
+                }
+              ]
+            },
+            {
+              "Action": "sts:GetServiceBearerToken",
+              "Condition": {
+                "StringEquals": {
+                  "sts:AWSServiceName": "codeartifact.amazonaws.com"
+                }
+              },
+              "Effect": "Allow",
+              "Resource": "*"
+            },
+            {
+              "Action": [
+                "sts:AssumeRole",
+                "sts:TagSession"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::Join": [
+                  "",
+                  [
+                    "arn:",
+                    {
+                      "Ref": "AWS::Partition"
+                    },
+                    ":iam::{{resolve:ssm:/lz/accounts/prd}}:role/cdk-lz-*"
+                  ]
+                ]
+              }
+            },
+            {
+              "Action": [
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "BuildLogs",
+                  "Arn"
+                ]
+              }
+            },
+            {
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Effect": "Allow",
+              "Resource": [
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":logs:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":",
+                      {
+                        "Ref": "AWS::AccountId"
+                      },
+                      ":log-group:/aws/codebuild/",
+                      {
+                        "Ref": "DeployPrdProject"
+                      },
+                      ":*"
+                    ]
+                  ]
+                },
+                {
+                  "Fn::Join": [
+                    "",
+                    [
+                      "arn:",
+                      {
+                        "Ref": "AWS::Partition"
+                      },
+                      ":logs:",
+                      {
+                        "Ref": "AWS::Region"
+                      },
+                      ":",
+                      {
+                        "Ref": "AWS::AccountId"
+                      },
+                      ":log-group:/aws/codebuild/",
+                      {
+                        "Ref": "DeployPrdProject"
+                      }
+                    ]
+                  ]
+                }
+              ]
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "PolicyName": "DeployPrdRoleDefaultPolicy2D798C14",
+        "Roles": [
+          {
+            "Ref": "DeployPrdRole1EDE953B"
+          }
+        ]
+      }
+    },
+    "DeployPrdProject": {
+      "Type": "AWS::CodeBuild::Project",
+      "Properties": {
+        "Artifacts": {
+          "Type": "CODEPIPELINE"
+        },
+        "Cache": {
+          "Type": "NO_CACHE"
+        },
+        "EncryptionKey": "alias/aws/s3",
+        "Environment": {
+          "ComputeType": "BUILD_GENERAL1_SMALL",
+          "EnvironmentVariables": [
+            {
+              "Name": "LZ_STAGE",
+              "Type": "PLAINTEXT",
+              "Value": "prd"
+            },
+            {
+              "Name": "LZ_TARGET_ACCOUNT",
+              "Type": "PLAINTEXT",
+              "Value": "{{resolve:ssm:/lz/accounts/prd}}"
+            },
+            {
+              "Name": "LZ_REGION",
+              "Type": "PLAINTEXT",
+              "Value": {
+                "Ref": "AWS::Region"
+              }
+            }
+          ],
+          "Image": "aws/codebuild/amazonlinux-aarch64-standard:3.0",
+          "ImagePullCredentialsType": "CODEBUILD",
+          "PrivilegedMode": true,
+          "Type": "ARM_CONTAINER"
+        },
+        "LogsConfig": {
+          "CloudWatchLogs": {
+            "GroupName": {
+              "Ref": "BuildLogs"
+            },
+            "Status": "ENABLED",
+            "StreamName": "deploy-prd"
+          }
+        },
+        "Name": {
+          "Fn::Join": [
+            "",
+            [
+              {
+                "Ref": "RepositoryName"
+              },
+              "-deploy-prd"
+            ]
+          ]
+        },
+        "ServiceRole": {
+          "Fn::GetAtt": [
+            "DeployPrdRole1EDE953B",
+            "Arn"
+          ]
+        },
+        "Source": {
+          "BuildSpec": "version: 0.2\nphases:\n  install:\n    runtime-versions:\n      nodejs: 24\n    commands:\n      - CA_TOKEN=$(aws codeartifact get-authorization-token --domain lz --domain-owner 537184156408 --query authorizationToken --output text) && npm config set @lz:registry=https://lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/ && npm config set //lz-537184156408.d.codeartifact.${AWS_REGION}.amazonaws.com/npm/packages/:_authToken=$CA_TOKEN\n      - npm ci --no-progress\n  build:\n    commands:\n      - npm run typecheck\n      - node -e \"const c=JSON.parse(require('fs').readFileSync('cdk.json','utf8')).context||{};if(c['@aws-cdk/core:bootstrapQualifier']!=='lz'||c['@aws-cdk/core:permissionsBoundary']?.name!=='lz-workload-boundary')throw new Error('cdk.json must keep qualifier lz and boundary lz-workload-boundary');\"\n      - rm -rf cdk.out\n      - npx cdk synth --quiet\n      - node -e \"const fs=require('fs'),vpcTypes=new Set(['AWS::BedrockAgentCore::Runtime','AWS::BedrockAgentCore::CodeInterpreterCustom','AWS::BedrockAgentCore::BrowserCustom']);for(const f of fs.readdirSync('cdk.out').filter(n=>n.endsWith('.template.json'))){const r=Object.values(JSON.parse(fs.readFileSync('cdk.out/'+f,'utf8')).Resources||{});for(const x of r){if(x.Type==='AWS::EC2::VPC')throw new Error('Workloads must use accountVpc(), not create VPCs');if(vpcTypes.has(x.Type)&&x.Properties?.NetworkConfiguration?.NetworkMode!=='VPC')throw new Error(x.Type+' must use VPC mode');if(x.Type==='AWS::BedrockAgentCore::Gateway'&&!x.Properties?.PolicyEngineConfiguration)throw new Error('Gateways must attach a PolicyEngine');}}\"\n      - npx cdk deploy --app cdk.out --all --require-approval never --progress events\n",
+          "Type": "CODEPIPELINE"
+        },
+        "TimeoutInMinutes": 30
+      }
+    },
+    "PipelineRoleDCFDBB91": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "codepipeline.amazonaws.com"
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "Description": "Pipeline: source, artifacts and starting its own builds",
+        "PermissionsBoundary": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":iam::",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":policy/lz-workload-boundary"
+            ]
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyDocument": {
+              "Statement": [
+                {
+                  "Action": [
+                    "s3:GetBucketLocation",
+                    "s3:GetBucketVersioning",
+                    "s3:GetObject",
+                    "s3:GetObjectVersion",
+                    "s3:ListBucket",
+                    "s3:PutObject"
+                  ],
+                  "Effect": "Allow",
+                  "Resource": [
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":s3:::",
+                          {
+                            "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+                          },
+                          "/*"
+                        ]
+                      ]
+                    },
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":s3:::",
+                          {
+                            "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "Action": [
+                    "codecommit:CancelUploadArchive",
+                    "codecommit:GetBranch",
+                    "codecommit:GetCommit",
+                    "codecommit:GetRepository",
+                    "codecommit:GetUploadArchiveStatus",
+                    "codecommit:UploadArchive"
+                  ],
+                  "Effect": "Allow",
+                  "Resource": {
+                    "Fn::Join": [
+                      "",
+                      [
+                        "arn:",
+                        {
+                          "Ref": "AWS::Partition"
+                        },
+                        ":codecommit:",
+                        {
+                          "Ref": "AWS::Region"
+                        },
+                        ":",
+                        {
+                          "Ref": "AWS::AccountId"
+                        },
+                        ":",
+                        {
+                          "Ref": "RepositoryName"
+                        }
+                      ]
+                    ]
+                  }
+                },
+                {
+                  "Action": [
+                    "codebuild:BatchGetBuilds",
+                    "codebuild:StartBuild"
+                  ],
+                  "Effect": "Allow",
+                  "Resource": [
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":codebuild:",
+                          {
+                            "Ref": "AWS::Region"
+                          },
+                          ":",
+                          {
+                            "Ref": "AWS::AccountId"
+                          },
+                          ":project/",
+                          {
+                            "Ref": "RepositoryName"
+                          },
+                          "-deploy-dev"
+                        ]
+                      ]
+                    },
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":codebuild:",
+                          {
+                            "Ref": "AWS::Region"
+                          },
+                          ":",
+                          {
+                            "Ref": "AWS::AccountId"
+                          },
+                          ":project/",
+                          {
+                            "Ref": "RepositoryName"
+                          },
+                          "-deploy-prd"
+                        ]
+                      ]
+                    },
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":codebuild:",
+                          {
+                            "Ref": "AWS::Region"
+                          },
+                          ":",
+                          {
+                            "Ref": "AWS::AccountId"
+                          },
+                          ":project/",
+                          {
+                            "Ref": "RepositoryName"
+                          },
+                          "-deploy-stg"
+                        ]
+                      ]
+                    },
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":codebuild:",
+                          {
+                            "Ref": "AWS::Region"
+                          },
+                          ":",
+                          {
+                            "Ref": "AWS::AccountId"
+                          },
+                          ":project/",
+                          {
+                            "Ref": "RepositoryName"
+                          },
+                          "-post-dev-checks"
+                        ]
+                      ]
+                    },
+                    {
+                      "Fn::Join": [
+                        "",
+                        [
+                          "arn:",
+                          {
+                            "Ref": "AWS::Partition"
+                          },
+                          ":codebuild:",
+                          {
+                            "Ref": "AWS::Region"
+                          },
+                          ":",
+                          {
+                            "Ref": "AWS::AccountId"
+                          },
+                          ":project/",
+                          {
+                            "Ref": "RepositoryName"
+                          },
+                          "-pre-deploy-checks"
+                        ]
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "Version": "2012-10-17"
+            },
+            "PolicyName": "pipeline"
+          }
+        ]
+      }
+    },
+    "Pipeline": {
+      "Type": "AWS::CodePipeline::Pipeline",
+      "Properties": {
+        "ArtifactStore": {
+          "Location": {
+            "Fn::Sub": "lz-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}"
+          },
+          "Type": "S3"
+        },
+        "Name": {
+          "Ref": "RepositoryName"
+        },
+        "PipelineType": "V2",
+        "RoleArn": {
+          "Fn::GetAtt": [
+            "PipelineRoleDCFDBB91",
+            "Arn"
+          ]
+        },
+        "Stages": [
+          {
+            "Actions": [
+              {
+                "ActionTypeId": {
+                  "Category": "Source",
+                  "Owner": "AWS",
+                  "Provider": "CodeCommit",
+                  "Version": "1"
+                },
+                "Configuration": {
+                  "RepositoryName": {
+                    "Ref": "RepositoryName"
+                  },
+                  "BranchName": {
+                    "Ref": "BranchName"
+                  },
+                  "PollForSourceChanges": false,
+                  "OutputArtifactFormat": "CODE_ZIP"
+                },
+                "Name": "Source",
+                "Namespace": "SourceVariables",
+                "OutputArtifacts": [
+                  {
+                    "Name": "Source"
+                  }
+                ],
+                "RunOrder": 1
+              }
+            ],
+            "Name": "Source"
+          },
+          {
+            "Fn::If": [
+              "HasPreDeployChecks",
+              {
+                "name": "PreDeployChecks",
+                "actions": [
+                  {
+                    "name": "Checks",
+                    "actionTypeId": {
+                      "category": "Build",
+                      "owner": "AWS",
+                      "provider": "CodeBuild",
+                      "version": "1"
+                    },
+                    "configuration": {
+                      "ProjectName": {
+                        "Ref": "PreDeployChecksProject"
+                      },
+                      "EnvironmentVariables": "[{\"name\":\"COMMIT_ID\",\"value\":\"#{SourceVariables.CommitId}\",\"type\":\"PLAINTEXT\"}]"
+                    },
+                    "inputArtifacts": [
+                      {
+                        "name": "Source"
+                      }
+                    ],
+                    "runOrder": 1
+                  }
+                ]
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Actions": [
+              {
+                "ActionTypeId": {
+                  "Category": "Build",
+                  "Owner": "AWS",
+                  "Provider": "CodeBuild",
+                  "Version": "1"
+                },
+                "Configuration": {
+                  "ProjectName": {
+                    "Ref": "DeployDevProject"
+                  },
+                  "EnvironmentVariables": "[{\"name\":\"COMMIT_ID\",\"value\":\"#{SourceVariables.CommitId}\",\"type\":\"PLAINTEXT\"}]"
+                },
+                "InputArtifacts": [
+                  {
+                    "Name": "Source"
+                  }
+                ],
+                "Name": "Deploy",
+                "RunOrder": 1
+              }
+            ],
+            "Name": "Dev"
+          },
+          {
+            "Fn::If": [
+              "HasPostDevChecks",
+              {
+                "name": "PostDevChecks",
+                "actions": [
+                  {
+                    "name": "Checks",
+                    "actionTypeId": {
+                      "category": "Build",
+                      "owner": "AWS",
+                      "provider": "CodeBuild",
+                      "version": "1"
+                    },
+                    "configuration": {
+                      "ProjectName": {
+                        "Ref": "PostDevChecksProject"
+                      },
+                      "EnvironmentVariables": "[{\"name\":\"COMMIT_ID\",\"value\":\"#{SourceVariables.CommitId}\",\"type\":\"PLAINTEXT\"}]"
+                    },
+                    "inputArtifacts": [
+                      {
+                        "name": "Source"
+                      }
+                    ],
+                    "runOrder": 1
+                  }
+                ]
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          },
+          {
+            "Actions": [
+              {
+                "ActionTypeId": {
+                  "Category": "Approval",
+                  "Owner": "AWS",
+                  "Provider": "Manual",
+                  "Version": "1"
+                },
+                "Configuration": {
+                  "CustomData": "Deploy #{SourceVariables.CommitId} to stg?"
+                },
+                "Name": "Approve",
+                "RunOrder": 1
+              },
+              {
+                "ActionTypeId": {
+                  "Category": "Build",
+                  "Owner": "AWS",
+                  "Provider": "CodeBuild",
+                  "Version": "1"
+                },
+                "Configuration": {
+                  "ProjectName": {
+                    "Ref": "DeployStgProject"
+                  },
+                  "EnvironmentVariables": "[{\"name\":\"COMMIT_ID\",\"value\":\"#{SourceVariables.CommitId}\",\"type\":\"PLAINTEXT\"}]"
+                },
+                "InputArtifacts": [
+                  {
+                    "Name": "Source"
+                  }
+                ],
+                "Name": "Deploy",
+                "RunOrder": 2
+              }
+            ],
+            "Name": "Stg"
+          },
+          {
+            "Actions": [
+              {
+                "ActionTypeId": {
+                  "Category": "Approval",
+                  "Owner": "AWS",
+                  "Provider": "Manual",
+                  "Version": "1"
+                },
+                "Configuration": {
+                  "CustomData": "Deploy #{SourceVariables.CommitId} to prd?"
+                },
+                "Name": "Approve",
+                "RunOrder": 1
+              },
+              {
+                "ActionTypeId": {
+                  "Category": "Build",
+                  "Owner": "AWS",
+                  "Provider": "CodeBuild",
+                  "Version": "1"
+                },
+                "Configuration": {
+                  "ProjectName": {
+                    "Ref": "DeployPrdProject"
+                  },
+                  "EnvironmentVariables": "[{\"name\":\"COMMIT_ID\",\"value\":\"#{SourceVariables.CommitId}\",\"type\":\"PLAINTEXT\"}]"
+                },
+                "InputArtifacts": [
+                  {
+                    "Name": "Source"
+                  }
+                ],
+                "Name": "Deploy",
+                "RunOrder": 2
+              }
+            ],
+            "Name": "Prd"
+          }
+        ]
+      },
+      "DependsOn": [
+        "ChecksRoleDefaultPolicyFF5AF755",
+        "ChecksRole85EFFAEF",
+        "DeployDevRoleDefaultPolicyF87B1391",
+        "DeployDevRole17DFD2F4",
+        "DeployPrdRoleDefaultPolicy2D798C14",
+        "DeployPrdRole1EDE953B",
+        "DeployStgRoleDefaultPolicy92B6D752",
+        "DeployStgRoleC2C57899"
+      ]
+    },
+    "TriggerRoleCC75D75F": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Statement": [
+            {
+              "Action": "sts:AssumeRole",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "events.amazonaws.com"
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "Description": "Starts the pipeline on pushes",
+        "PermissionsBoundary": {
+          "Fn::Join": [
+            "",
+            [
+              "arn:",
+              {
+                "Ref": "AWS::Partition"
+              },
+              ":iam::",
+              {
+                "Ref": "AWS::AccountId"
+              },
+              ":policy/lz-workload-boundary"
+            ]
+          ]
+        }
+      }
+    },
+    "TriggerRoleDefaultPolicy9965C25F": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyDocument": {
+          "Statement": [
+            {
+              "Action": "codepipeline:StartPipelineExecution",
+              "Effect": "Allow",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "Pipeline",
+                  "Arn"
+                ]
+              }
+            }
+          ],
+          "Version": "2012-10-17"
+        },
+        "PolicyName": "TriggerRoleDefaultPolicy9965C25F",
+        "Roles": [
+          {
+            "Ref": "TriggerRoleCC75D75F"
+          }
+        ]
+      }
+    },
+    "Trigger": {
+      "Type": "AWS::Events::Rule",
+      "Properties": {
+        "Description": "Starts the pipeline when the branch changes",
+        "EventPattern": {
+          "source": [
+            "aws.codecommit"
+          ],
+          "detail-type": [
+            "CodeCommit Repository State Change"
+          ],
+          "resources": [
+            {
+              "Fn::Join": [
+                "",
+                [
+                  "arn:",
+                  {
+                    "Ref": "AWS::Partition"
+                  },
+                  ":codecommit:",
+                  {
+                    "Ref": "AWS::Region"
+                  },
+                  ":",
+                  {
+                    "Ref": "AWS::AccountId"
+                  },
+                  ":",
+                  {
+                    "Ref": "RepositoryName"
+                  }
+                ]
+              ]
+            }
+          ],
+          "detail": {
+            "event": [
+              "referenceCreated",
+              "referenceUpdated"
+            ],
+            "referenceType": [
+              "branch"
+            ],
+            "referenceName": [
+              {
+                "Ref": "BranchName"
+              }
+            ]
+          }
+        },
+        "State": "ENABLED",
+        "Targets": [
+          {
+            "Arn": {
+              "Fn::GetAtt": [
+                "Pipeline",
+                "Arn"
+              ]
+            },
+            "Id": "Target0",
+            "RoleArn": {
+              "Fn::GetAtt": [
+                "TriggerRoleCC75D75F",
+                "Arn"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Conditions": {
+    "HasPreDeployChecks": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "PreDeployChecksBuildspec"
+            },
+            ""
+          ]
+        }
+      ]
+    },
+    "HasPostDevChecks": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "PostDevChecksBuildspec"
+            },
+            ""
+          ]
+        }
+      ]
+    }
+  },
+  "Outputs": {
+    "PipelineName": {
+      "Value": {
+        "Ref": "Pipeline"
+      }
+    },
+    "PipelineUrl": {
+      "Value": {
+        "Fn::Join": [
+          "",
+          [
+            "https://",
+            {
+              "Ref": "AWS::Region"
+            },
+            ".console.aws.amazon.com/codesuite/codepipeline/pipelines/",
+            {
+              "Ref": "Pipeline"
+            },
+            "/view?region=",
+            {
+              "Ref": "AWS::Region"
+            }
+          ]
+        ]
+      }
+    },
+    "BuildLogGroup": {
+      "Value": {
+        "Ref": "BuildLogs"
+      }
+    }
+  }
+}

@@ -33,6 +33,7 @@ Library upgrades and pattern changes require developer effort. New components, d
 ### Outside the initial implementation
 
 - A universal user-intent authorization language, arbitrary RAR interpretation, or task-scoped token issuance.
+- AgentCore Runtime deployments, verification, and quota increase requests for Stg and Prd. Runtime delivery ends in Dev.
 - An LLM interpreting prompts at Gateway, or copying conversation history to Gateway for authorization.
 - Mandatory token exchange on every hop, a mandatory A2A mesh, or a new multi-agent orchestration framework.
 - Automatic approval of architecture changes or automatic rewriting of seeded repositories.
@@ -110,7 +111,7 @@ Teams keep the freedom to build within the landing-zone boundary. An outcome adv
 
 - Management retains the current organization, portfolio, and baseline administration responsibilities.
 - Each team's tooling account hosts source, pipelines, versioned seed artifacts, and release metadata.
-- Each dev/stg/prd account hosts its own Runtime, Gateway endpoints, policy engines, tool backends, and sample data.
+- Dev hosts the Runtime workloads. Each account hosts the Gateways, policy engines, tool backends, and sample data for its own supported workloads. Gateway/MCP workloads that require no Runtime can run in Stg and Prd.
 - Start with a single-account, single-Region workload chain in each environment. Do not depend on temporal session propagation across accounts or Regions [S11]. Sharing tools across teams/accounts is a later reviewed capability.
 - Use separate agent-ingress HTTP Gateway and MCP aggregation Gateway resources where required by the target-mode restrictions. Do not assume an MCP-mode gateway accepts Runtime HTTP targets [S3].
 
@@ -242,8 +243,8 @@ A container profile can follow for workloads needing it. It needs an explicitly 
 3. Platform-owned configuration/contract validation and artifact/evidence recording.
 4. Dev infrastructure and application release through the scoped paths.
 5. Protected acceptance tests, including private authenticated paths and no-bypass tests.
-6. Existing stg approval model, then stg release and required validation.
-7. Existing prd approval model, then prd release and a bounded smoke check.
+6. For workloads that require no Runtime, use the existing Stg approval model, then release and validate in Stg.
+7. For those same workloads, use the existing Prd approval model, then release and run a bounded smoke check in Prd.
 
 Per-environment synthesis may be necessary for account-specific templates; bind each validated template/assembly to the source, baseline, declaration, and immutable application artifact. A production approval must identify what is actually being deployed. Later support rollback to a known compatible artifact/configuration pair.
 
@@ -268,7 +269,7 @@ Keep the existing optional team check stages unchanged for generic workloads. Ag
 - [x] Spike organization Config rules in team-a-dev before building them: whether the AgentCore types (Runtime, Gateway, GatewayTarget, Policy) are recordable and which configuration item IDs and fields they carry (otherwise a periodic rule lists them through the API); whether a change-triggered custom Lambda rule works with a DAILY recorder; whether an on-demand evaluation re-evaluates every resource and can be started from a member account; the recorder's service-linked-role path; cost per scan; and where delivery goes (`config/` prefix in lz-logs or a bucket per account). (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#phase-1-aws-config-spike-team-a-dev-2026-12-02): all four types are recorded with the fields the checks need, except the Runtime resource policy; AC-01 and AC-02 are Guard rules, AC-03 and AC-06 custom Lambda rules; the organization rule deploys only to included accounts and the admin can start it from the member; recording is continuous at about $0.02 per scan; delivery goes to lz-logs `config/` through one `aws:SourceOrgID` statement.)
 - [x] Add opt-in configuration, the shared construct package, and account prerequisites: trusted access for `config-multiaccountsetup.amazonaws.com`, and in each enabled account the Config service-linked role, then a recorder (`INCLUSION_BY_RESOURCE_TYPES` for the four AgentCore types, CONTINUOUS, no `AWS::Lambda::Function`), delivery channel to the management Config bucket `lz-config-<account>-<region>` (one `aws:SourceOrgID` statement in its bucket policy; prove the cross-account write), and `lz-config-evaluator` role. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#phase-1-account-prerequisites-2026-12-02).)
 - [x] Add the organization Config rules from the management account and `npm run scan:agentcore`: `lz-admin` assumes `OrganizationAccountAccessRole` in each enabled account, calls `StartConfigRulesEvaluation` on the `OrgConfigRule-*` rules, and prints NON_COMPLIANT resources (no aggregator; list resources with `list-discovered-resources`, not the counts API). Guard rules: AC-01 `CUSTOM_JWT` gateway without allowed clients or audience; AC-02 Policy in `LOG_ONLY`, excluding dev accounts. Custom Lambda rules (prove the management Lambda and member role path): AC-06 Runtime subnet with a route to an internet or NAT gateway; AC-03 tool Lambda behind a gateway target with resource-policy statements or invocable by roles other than the gateway role (administrator and platform roles reported separately); AC-03 Runtime without a gateway-only resource policy. Management deploys need approval. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#phase-1-organization-config-rules-2026-12-02).)
-### Pass 1 End to end: P1–P3 from the catalog to prd
+### Pass 1 End to end: P1–P3 from the catalog to Dev
 
 Breadth first: every piece exists and works on the happy path plus the key denials. Iterate in team-a-dev with direct deploys; one e2e suite is the test.
 
@@ -276,10 +277,10 @@ Breadth first: every piece exists and works on the happy path plus the key denia
 - [x] Starters P1 (Lambda tool), P2 (two-user read, ownership check in the tool) and P3 (SNS trigger, ticket example) on the library, deployed to team-a-dev. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#pass-1-2026-12-04).)
 - [x] Controls: the native-key SCP guardrails, `ProtectComplianceRecording` (deny stopping, deleting, or changing the recorder and delivery channel, except platform roles), and `lz-config-*` in the protected role patterns. One management deploy. (`lz-network-guardrails` is deployed: one platform VPC per account, endpoints only through `lz-vpc-endpoint`.)
 - [x] Catalog: publish `@lz/agentcore-constructs` to shared CodeArtifact (`lz-package-registry`), package starters (`lz-governed-mcp`, `lz-user-context-agent`, `lz-event-driven-agent`, seeded retained repositories) and the ZIP packaging profile; move `lz-pipeline` and `lz-repository` to L2s per [AGENTS.md](AGENTS.md#cdk-constructs) (typed `CfnPipeline` for the conditional stages; stable logical IDs and retained resources); snapshot; update team-a's provisioned products.
-- [x] Provision P1–P3 as Deployer and deliver through the team pipeline (`Source -> Package -> Dev`, pulling `@lz/agentcore-constructs` from CodeArtifact; `stg`/`prd` stacks torn down and verification skipped while AWS's `0.0` `Total Agents per Account` quota `L-F4575653` remains on those sub-accounts).
+- [x] Provision P1–P3 as Deployer and deliver through the team pipeline (`Source -> Package -> Dev`, pulling `@lz/agentcore-constructs` from CodeArtifact). P1, which uses no Runtime, also passed through Stg and Prd. Stg and Prd Runtime promotion is out of scope because both accounts have zero Runtime quota (`L-F4575653`).
 - [x] `npm run verify:agentcore:e2e`: per pattern, the allowed call works; direct Runtime and tool calls, user A reading B's records, and one SCP-covered change fail; the scan flags one non-compliant fixture. It replaces the Phase 0 probe suites (`verify:agentcore:{probe,pilot,guardrails,identity,invocation}`), which are deleted with the probe stack. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#pass-1-2026-12-04).)
 
-**Exit:** P1–P3 provisioned from the catalog run in prd through the pipeline, and the e2e suite passes.
+**Exit:** P1–P3 provisioned from the catalog run in Dev through the pipeline, the e2e suite passes in Dev, and P1 validates the Gateway/MCP promotion path through Prd.
 
 ### Pass 2 Harden
 
@@ -312,8 +313,9 @@ Breadth first: every piece exists and works on the happy path plus the key denia
 
 ### Later work — Wave 4: Container packaging profile, 3LO/OBO & Agent Registry
 
-- [ ] Add opt-in container Runtime packaging profile (`RuntimeArtifact.fromEcrRepository`, ARM64 image build, immutable ECR image digest recorded and verified in `release-manifest.json`) to `pipeline-product.ts` and `AgentRuntime`, keeping existing ZIP starters and generic pipelines Docker-free; prove live in `team-a-dev` with `ecr.api`/`ecr.dkr` VPC endpoints.
-- [ ] Probe `OAuth2CredentialProvider` / `ConsentPortal` (delegated 3LO/OBO against an internal Cognito OAuth target), AWS Organizations Agent Registry (`S18`), and `Evaluator` / `OnlineEvaluationConfig`; promote supported constructs with live e2e coverage and record any platform/egress boundaries (RAR remains a separate research item).
+- [x] Prove the opt-in ARM64 container Runtime profile, invocation and direct-invocation denial in `team-a-dev` with the `ecr.api` and `ecr.dkr` VPC endpoints. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-4-container-packaging-2026-12-09).)
+- [x] Verify `lz-container-pipeline` v2 end to end in `team-a-dev`. The app declares its Docker context and `cdk deploy` builds and publishes the asset under the CDK asset hash in the immutable bootstrap repository. ZIP starters and generic pipelines stay Docker-free. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#cdk-container-assets-2026-12-10).)
+- [x] Probe `OAuth2CredentialProvider` / `ConsentPortal` (delegated 3LO/OBO against a Cognito-protected team target), AWS Organizations Agent Registry (`S18`), and `Evaluator` / `OnlineEvaluationConfig`. Publish supported constructs and record the live coverage and network boundaries. RAR remains a separate research item. (Evidence in [phase0-evidence.md](docs/agentcore/phase0-evidence.md#wave-4-identity-evaluations-and-registry-probes-2026-12-09).)
 
 ## 10. Tests and evidence required
 

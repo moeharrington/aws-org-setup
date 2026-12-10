@@ -308,6 +308,10 @@ clearing a non-compliant tool resource policy, P1–P3 happy paths and direct/un
 happy path + direct/unpermitted denials in `team-a-prd`. On initial product creation, CodePipeline can start `Package`
 seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `DependsOn` on build role policies).
 
+**Rollout scope (2026-12-10):** Dev is the delivery and acceptance environment for AgentCore Runtime. Stg and Prd
+Runtime deployments, verification, and quota increase requests are outside the rollout. The quota-free Gateway/MCP
+promotion evidence above still applies.
+
 ## Pass 2 Harden (2026-12-07)
 
 - **Shared Runtime security group:** `lz-team-a-network` adds `RuntimeSecurityGroup` (`/lz/network/runtime-security-group-id`),
@@ -420,6 +424,113 @@ seconds before `PackageRoleDefaultPolicy` finishes creating (Pass 2: add `Depend
   StgMcp (stg)` over VPC PrivateLink with correlation-ID & hop propagation, plus hop-budget exhaustion, caller
   supervisor-bypass (`403`), unpermitted cross-account IAM caller (`403`), unpermitted same-account Cedar caller, and
   direct `InvokeAgentRuntime` (`AccessDeniedException`) denials.
+
+## Wave 4 container packaging (2026-12-09)
+
+- `lz-container-pipeline` v1 is an opt-in Service Catalog product for a CodeCommit repository with an `agent/Dockerfile`.
+  Only its Package project uses privileged CodeBuild. It builds one Linux ARM64 OCI archive and records `commitId`,
+  `agentImageDigest` and `agentImageTarSha256`. Deploy stages validate the archive and the synthesized Runtime URI,
+  promote the original OCI manifest and blobs using the target account's image-publishing role, verify the ECR digest
+  and deploy the checked assembly. ZIP and generic product snapshots are unchanged.
+- `AgentRuntime` uses the account VPC and the shared Runtime security group for both artifact formats. The CDK L2's
+  `fromEcrRepository` takes a tag, so `fromImageUri` renders the digest URI and the construct grants ECR pull before
+  CloudFormation creates the Runtime.
+- Live in `team-a-dev`: provisioned `ecr.api` and `ecr.dkr` through the account-services catalog and used the existing
+  S3 endpoint. Built the scratch ARM64 fixture with BuildKit and ran the Package and Deploy manifest commands against it.
+  ECR returned the expected digest `sha256:438202bfb41115dcb6c7247411bf9df4eba5805d6f3e779849e4def5bc296d66`.
+  The direct CDK e2e test confirmed the VPC Runtime used this digest, the governed IAM Gateway returned
+  `{"architecture":"arm64"}`, and the direct Runtime call returned `AccessDeniedException`. Cleanup removed the stack,
+  the probe image and both temporary ECR endpoints.
+- Unit coverage verifies Docker isolation, changed commit and archive rejection, architecture validation, and rejection
+  of a Runtime with a mutable image tag. The approved management change set registered `lz-container-pipeline` v1
+  (`prod-casgljbpv2a2e`).
+- **Service Catalog pipeline smoke test:** provisioned the synthetic CodeCommit repository and container pipeline
+  `agentcore-e2e-container-pipe-061e6b` in tooling, plus both ECR interface endpoints in dev. CodePipeline execution
+  `9bdea549-16f4-4597-80ec-c79ef7c173f1` passed Source and Package for commit
+  `eddcd407236c20a714c428c3dbe5dd43af68fefc`. Dev verified the packaged archive SHA-256
+  `61536cd03b40be33fa13601a98ff31e3171668c5ce62fbde3e57be26600d095e` and read back the matching release manifest
+  digest `sha256:3ee5e0d0d908f4e32c26e7f1a6695b370d49ff91357d80f642e7451309dba3fd` from target-account ECR.
+  CloudFormation then reported `NotStabilized` for Runtime `e2e_container_061e6b-s1GuT6Cvz1` with
+  “An internal error occurred while processing your request. Please try again.” CloudTrail recorded the same
+  `logs:PutResourcePolicy` denial for this Runtime, the successful direct probe and the successful retry. The first
+  failure's root cause remains unverified.
+- After removing the rolled-back stack, retried only Dev in the same execution using the existing Package artifact.
+  CodeBuild `agentcore-e2e-container-pipe-061e6b-deploy-dev:322d11c8-7433-479e-983f-6ce8bfeb537a` verified the same
+  commit, archive SHA-256 and ECR digest. Dev succeeded, and `GetAgentRuntime` confirmed the matching digest and `VPC`
+  mode on `e2e_container_061e6b-AC93c2DYfa`. The IAM Gateway returned `{"architecture":"arm64"}` and direct invocation
+  returned `AccessDeniedException`. Stopped the execution at the Stg approval gate. Neither Stg nor Prd deployed.
+- Cleanup verified removal of the Dev stack, both ECR interface endpoints, the ECR image tag, the Runtime and pipeline
+  log groups, the provisioned pipeline and the retained synthetic CodeCommit repository. The two S3 build artifacts are
+  covered by the shared tooling bucket's verified seven-day expiration rule.
+
+## CDK container assets (2026-12-10)
+
+- `lz-container-pipeline` v2 validates the app's synthesized assembly in each deploy stage. `cdk deploy --app cdk.out`
+  builds the app's `AgentRuntimeArtifact.fromAsset` Docker context and publishes it to the target account's immutable
+  `cdk-lz-container-assets` repository. CDK selects the image by its source asset hash. Stage builds use the same source
+  revision and may produce different ECR manifest digests. Docker is enabled on the container deploy projects.
+- Approved management change set `cdk-container-assets-v2-20261210` activated v2 (`pa-gjqpcgwppjt4m`) and preserved
+  the original v1 URL, artifact ID (`pa-g7buj6ua2fr7q`) and active state. Synthesis emitted an ARM64 Docker asset
+  named `Agent/Runtime/AgentRuntimeArtifact`, and the direct `cdk deploy` built and pushed it under CDK's asset tag.
+  The direct Dev fixture's Gateway returned `{"architecture":"arm64"}`, and direct Runtime invocation returned
+  `AccessDeniedException`.
+- The v2 Service Catalog fixture ran commit `5a2e51b24e2500d5c1da8b34c1df21fc0ad17022` in execution
+  `b33fa9ab-943f-49d0-94ea-f8709a307109`. Dev CodeBuild used CDK to build and publish the ARM64 Docker context under
+  asset tag `cb3c3277c3c6cf64a06d6df8ec8989de079613d926b1e1cbfa3a2471040d8978`, which ECR reported as digest
+  `sha256:7dcfb75174eb7690c0caa873560bd080ad028409f8ce4b31cbd5fff7d8aaba03`. The initial stack rolled back because
+  the direct fixture had the same Runtime name. After deleting that fixture and the rolled-back stack, retried Dev for
+  the same commit and existing CDK asset. Dev build `agentcore-e2e-container-v2-5aa643-deploy-dev:65c7f911-898a-47eb-9633-2ca1682843a4`
+  and the Source and Dev stages succeeded. Runtime `e2e_container_5aa643-YMZxna967B` used the expected immutable tag in
+  VPC mode. The Gateway returned `{"architecture":"arm64"}`, and direct invocation returned `AccessDeniedException`.
+  Stopped the execution at Stg approval. Neither Stg nor Prd deployed.
+- Cleanup verified removal of both Dev fixtures, test image tags, Runtime and build logs, both ECR interface endpoints,
+  and the temporary pipeline and repository. The pipeline source artifact follows the shared bucket's seven-day expiry.
+- The organization audit found no provisioned `lz-container-pipeline` instances, four existing pipelines and 16
+  unprivileged CodeBuild projects. The legacy builder appears only in the historical v1 catalog template. Set that
+  artifact to inactive and deprecated without changing its ID or template. The team tooling Deployer can see only v2.
+  Published `@lz/agentcore-constructs` 0.4.1 with the old environment override removed. The declared Docker context
+  synthesizes to CDK's ARM64 asset even when the old variable is present in the calling environment. All four ZIP
+  seeds rebuilt with 0.4.1 in a temporary staging copy. The released ZIP seeds remain pinned to their original versions.
+
+## Wave 4 Identity, Evaluations and Registry probes (2026-12-09)
+
+- **Consent Portal 3LO:** the dev portal and its Gateway shared the primary Cognito issuer. A separate outbound OAuth
+  client used the provider's generated callback, and the 3LO target used the portal's `/connect/callback` return URL.
+  AWS rejected the target with the default MCP version and accepted it with `2025-11-25`. In headless Chromium, the
+  synthetic user signed in, connected the target and read the synthetic record through the Gateway. An anonymous direct
+  request returned 401 and the same user's Gateway call before consent returned no record. The test target was a
+  Cognito-protected HTTPS API; private IdP and private target routing were outside this probe.
+- **Cognito OBO:** a synthetic user signed in with authorization code + PKCE. An IAM role with a scoped workload identity
+  minted the JWT-bound workload token and `GetResourceOauth2Token(ON_BEHALF_OF_TOKEN_EXCHANGE)` obtained a downstream
+  token preserving the user's `sub`, with the registered resource audience, requested scope and intermediary `act.sub`.
+  The Cognito token endpoint requires Managed Login v2 and `ALLOW_TOKEN_EXCHANGE_DELEGATION` on the exchange app client.
+  The token request uses `subject_token_type=urn:ietf:params:oauth:token-type:access_token`. Cognito rejected the exchange
+  on the classic hosted domain and before enabling the delegation flow. The calling role also needs a read grant on the
+  provider's generated Secrets Manager secret. In the pinned CDK version, reading the entire `ClientSecretArn` CloudFormation
+  attribute produces an object in the IAM policy. The grant instead scopes the ARN to the provider's generated secret name.
+- **Evaluations:** the custom Nova Lite evaluator scored a synthetic Strands-format trace as `Relevant` through `Evaluate`.
+  `OnlineEvaluationConfig` created successfully against the dev Runtime's default endpoint with 0.01% sampling and execution
+  disabled for the probe. No workload traces were sampled. The live control plane rejected a judge token budget of 256
+  and accepted 512. Both evaluation resources were removed.
+- **Account Registry:** `AWS::AgentRegistry::Registry` accepted `ACCOUNT` scope even though the pinned CDK template validator
+  warned. The Registry reached `READY` with `ACTIVE` detection and discovered the dev fixture Gateway as a `DRAFT` record
+  with `DETECTED_FROM` provenance. The test disabled discovery before deleting the record and its Registry stack.
+- **Organization Registry:** after enabling `agent-registry.amazonaws.com` trusted access and creating its service-linked
+  role in management, the temporary `ORGANIZATION` Registry reached `READY` with `ACTIVE` detection. It created a
+  `DRAFT` record in management with `DETECTED_FROM` provenance pointing to the Consent Portal Gateway in `team-a-dev`.
+  The probe used the management account as owner and kept records under manual approval. Cleanup deleted the test record,
+  registry, and management service-linked role, then verified trusted access was disabled again.
+- **Release:** published `@lz/agentcore-constructs@0.4.0` to CodeArtifact. The Wave 4 cases in `verify:agentcore:e2e`
+  use temporary fixtures. The hosted consent case accepts the path to a Playwright module via
+  `AGENTCORE_E2E_CONSENT_BROWSER` and runs with the `AGENTCORE_E2E_OAUTH` fixture enabled. RAR remains a separate item.
+- **Starter seeds:** generated four ZIPs in `starters/releases/v2/` with `0.4.0` pinned in the app and lockfile.
+  The manifest reads the version pinned in the archives. Full and selective rebuilds reproduced the released ZIPs
+  and manifest byte-for-byte after the library advanced to `0.4.1`.
+  The v3 product templates retain the existing v2 template URLs by using the original raw content hashes.
+  CloudFormation matches Service Catalog artifacts by both name and URL, and the CDK's snapshot helper fingerprints
+  the same file differently once it moves into history. [CloudFormation product reference](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-servicecatalog-cloudformationproduct.html)
+  The approved management deployment activated v3 for all four starter products. Service Catalog readback confirmed
+  the original v1 and v2 provisioning artifact IDs and their active states for each product.
 
 ## Lessons for Phase 1
 

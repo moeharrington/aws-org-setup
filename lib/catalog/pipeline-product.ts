@@ -46,6 +46,12 @@ export const DEPLOY_BUILDSPEC = {
 const BUNDLE_HASH_EXPRESSION =
   "const fs=require('fs'),crypto=require('crypto');const h=crypto.createHash('sha256');if(fs.existsSync('agent/_bundle')){const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){const p=d+'/'+e.name;e.isDirectory()?walk(p):h.update(p+'\\0').update(fs.readFileSync(p));}};walk('agent/_bundle');}";
 
+const CDK_JSON_CHECK_CMD =
+  "node -e \"const c=JSON.parse(require('fs').readFileSync('cdk.json','utf8')).context||{};if(c['@aws-cdk/core:bootstrapQualifier']!=='lz'||c['@aws-cdk/core:permissionsBoundary']?.name!=='lz-workload-boundary')throw new Error('cdk.json must keep qualifier lz and boundary lz-workload-boundary');\"";
+
+const TEMPLATE_CHECK_CMD =
+  "node -e \"const fs=require('fs'),vpcTypes=new Set(['AWS::BedrockAgentCore::Runtime','AWS::BedrockAgentCore::CodeInterpreterCustom','AWS::BedrockAgentCore::BrowserCustom']);for(const f of fs.readdirSync('cdk.out').filter(n=>n.endsWith('.template.json'))){const r=Object.values(JSON.parse(fs.readFileSync('cdk.out/'+f,'utf8')).Resources||{});for(const x of r){if(x.Type==='AWS::EC2::VPC')throw new Error('Workloads must use accountVpc(), not create VPCs');if(vpcTypes.has(x.Type)&&x.Properties?.NetworkConfiguration?.NetworkMode!=='VPC')throw new Error(x.Type+' must use VPC mode');if(x.Type==='AWS::BedrockAgentCore::Gateway'&&!x.Properties?.PolicyEngineConfiguration)throw new Error('Gateways must attach a PolicyEngine');}}\"";
+
 /**
  * Unprivileged AgentCore ZIP packaging and mandatory platform contract validation stage: runs outside editable team
  * buildspecs, validates `cdk.json` boundary/qualifier and synthesizes templates to reject non-compliant resources before
@@ -58,10 +64,10 @@ export const AGENTCORE_ZIP_PACKAGE_BUILDSPEC = {
     build: {
       commands: [
         'npm run typecheck',
-        'node -e "const c=JSON.parse(require(\'fs\').readFileSync(\'cdk.json\',\'utf8\')).context||{};if(c[\'@aws-cdk/core:bootstrapQualifier\']!==\'lz\'||c[\'@aws-cdk/core:permissionsBoundary\']?.name!==\'lz-workload-boundary\')throw new Error(\'cdk.json must keep qualifier lz and boundary lz-workload-boundary\');"',
+        CDK_JSON_CHECK_CMD,
         'if [ -f agent/requirements.txt ]; then python3 -m pip install --quiet --disable-pip-version-check --no-compile --platform manylinux2014_aarch64 --python-version 3.13 --implementation cp --only-binary=:all: --target agent/_bundle -r agent/requirements.txt && cp agent/*.py agent/_bundle/ && find agent/_bundle -exec touch -d 1980-01-01T00:00:00Z {} +; fi',
         'LZ_TARGET_ACCOUNT=000000000000 LZ_REGION=us-east-1 LZ_STAGE=validate npx cdk synth --quiet',
-        'node -e "const fs=require(\'fs\'),vpcTypes=new Set([\'AWS::BedrockAgentCore::Runtime\',\'AWS::BedrockAgentCore::CodeInterpreterCustom\',\'AWS::BedrockAgentCore::BrowserCustom\']);for(const f of fs.readdirSync(\'cdk.out\').filter(n=>n.endsWith(\'.template.json\'))){const r=Object.values(JSON.parse(fs.readFileSync(\'cdk.out/\'+f,\'utf8\')).Resources||{});for(const x of r){if(x.Type===\'AWS::EC2::VPC\')throw new Error(\'Workloads must use accountVpc(), not create VPCs\');if(vpcTypes.has(x.Type)&&x.Properties?.NetworkConfiguration?.NetworkMode!==\'VPC\')throw new Error(x.Type+\' must use VPC mode\');if(x.Type===\'AWS::BedrockAgentCore::Gateway\'&&!x.Properties?.PolicyEngineConfiguration)throw new Error(\'Gateways must attach a PolicyEngine\');}}"',
+        TEMPLATE_CHECK_CMD,
         `node -e "${BUNDLE_HASH_EXPRESSION}const m={commitId:process.env.COMMIT_ID||'unknown',agentBundleSha256:fs.existsSync('agent/_bundle')?h.digest('hex'):null};fs.writeFileSync('release-manifest.json',JSON.stringify(m,null,2)+'\\n');console.log(JSON.stringify(m));"`,
         'rm -rf node_modules cdk.out',
       ],
@@ -84,6 +90,24 @@ export const AGENTCORE_DEPLOY_BUILDSPEC = {
   },
 };
 
+/** Validate and deploy the same assembly. CDK builds and publishes the app's Docker image assets. */
+export const AGENTCORE_CONTAINER_DEPLOY_BUILDSPEC = {
+  version: 0.2,
+  phases: {
+    install: { 'runtime-versions': { nodejs: NODE_VERSION }, commands: NPM_INSTALL_COMMANDS },
+    build: {
+      commands: [
+        'npm run typecheck',
+        CDK_JSON_CHECK_CMD,
+        'rm -rf cdk.out',
+        'npx cdk synth --quiet',
+        TEMPLATE_CHECK_CMD,
+        'npx cdk deploy --app cdk.out --all --require-approval never --progress events',
+      ],
+    },
+  },
+};
+
 /** Optional, team-defined steps (e.g. SAST before Dev, integration tests after Dev); empty skips the stage. */
 export const CHECK_STAGES = [
   { stage: 'PreDeployChecks', parameter: 'PreDeployChecksBuildspec', after: 'Source', project: 'pre-deploy-checks' },
@@ -98,6 +122,10 @@ export interface DeliveryPipelineOptions {
   readonly branchName: string;
   /** Optional packaging buildspec run once before Dev; its output artifact feeds Dev, Stg and Prd. */
   readonly packageBuildSpec?: Record<string, any>;
+  /** Optional override for the deploy buildspec. */
+  readonly deployBuildSpec?: Record<string, any>;
+  /** Enables Docker on the deploy projects for CDK image assets. */
+  readonly privilegedDeploy?: boolean;
   /** Resources (e.g. a newly seeded repository) that must finish creating before the pipeline starts its first run. */
   readonly dependsOn?: CfnResource[];
 }
@@ -149,7 +177,14 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
     return role;
   };
 
-  const pipelineProject = (id: string, suffix: string, role: Role, buildSpec: Record<string, any>, variables: Record<string, string>) => {
+  const pipelineProject = (
+    id: string,
+    suffix: string,
+    role: Role,
+    buildSpec: Record<string, any>,
+    variables: Record<string, string>,
+    privileged = false,
+  ) => {
     const project = new PipelineProject(stack, id, {
       projectName: projectName(suffix),
       role,
@@ -157,6 +192,7 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
       environment: {
         buildImage: LinuxArmBuildImage.AMAZON_LINUX_2023_STANDARD_3_0,
         computeType: ComputeType.SMALL,
+        ...(privileged ? { privileged: true } : {}),
         environmentVariables: Object.fromEntries(Object.entries(variables).map(([k, value]) => [k, { value }])),
       },
       logging: { cloudWatch: { logGroup, prefix: suffix } },
@@ -247,13 +283,14 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
       new PolicyStatement({ actions: ['s3:PutObject'], resources: [`${bucketArn}/*`] }),
     ]);
     buildRoles.push(packageRole);
-    const pkg = pipelineProject('PackageProject', 'package', packageRole, options.packageBuildSpec, { LZ_STAGE: 'package' });
+    const pkg = pipelineProject('PackageProject', 'package', packageRole, options.packageBuildSpec,
+      { LZ_STAGE: 'package' });
     startedProjects.push(projectName('package'));
     deployInputArtifact = 'Packaged';
     stages.push({ name: 'Package', actions: [buildAction('Package', pkg.projectName, 1, 'Source', 'Packaged')] });
   }
 
-  const deploySpec = options.packageBuildSpec ? AGENTCORE_DEPLOY_BUILDSPEC : DEPLOY_BUILDSPEC;
+  const deploySpec = options.deployBuildSpec ?? (options.packageBuildSpec ? AGENTCORE_DEPLOY_BUILDSPEC : DEPLOY_BUILDSPEC);
   for (const env of PIPELINE_ENVIRONMENTS) {
     const targetAccount = resolveSsm(platformParameterName(`accounts/${env}`));
     const role = buildRole(`Deploy${capitalize(env)}Role`, `Pipeline ${env} deployment: only the CDK roles of the ${env} account`, [
@@ -267,7 +304,7 @@ export function addDeliveryPipeline(stack: Stack, options: DeliveryPipelineOptio
       LZ_STAGE: env,
       LZ_TARGET_ACCOUNT: targetAccount,
       LZ_REGION: Aws.REGION,
-    });
+    }, options.privilegedDeploy);
     startedProjects.push(projectName(`deploy-${env}`));
     const approval = {
       name: 'Approve',
@@ -373,5 +410,32 @@ export class PipelineProduct extends PlatformProductStack {
     }).valueAsString;
 
     addDeliveryPipeline(this, { repositoryName, branchName });
+  }
+}
+
+/** Opt-in AgentCore pipeline for apps that deploy Docker image assets through CDK. */
+export class ContainerPipelineProduct extends PlatformProductStack {
+  constructor(scope: Construct, id: string, props?: ProductStackProps) {
+    super(scope, id, props);
+
+    const repositoryName = new CfnParameter(this, 'RepositoryName', {
+      type: 'String',
+      description: 'Existing repository in this account with a CDK app that declares Docker image assets; also the pipeline name',
+      allowedPattern: REPOSITORY_NAME_PATTERN,
+      constraintDescription: REPOSITORY_NAME_CONSTRAINT,
+    }).valueAsString;
+    const branchName = new CfnParameter(this, 'BranchName', {
+      type: 'String',
+      description: 'Pushes to this branch start the pipeline',
+      default: 'main',
+      allowedPattern: BRANCH_NAME_PATTERN,
+    }).valueAsString;
+
+    addDeliveryPipeline(this, {
+      repositoryName,
+      branchName,
+      deployBuildSpec: AGENTCORE_CONTAINER_DEPLOY_BUILDSPEC,
+      privilegedDeploy: true,
+    });
   }
 }

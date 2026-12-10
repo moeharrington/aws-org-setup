@@ -1,6 +1,6 @@
 {
   "name": "@lz/agentcore-constructs",
-  "version": "0.3.1",
+  "version": "0.4.1",
   "private": true,
   "description": "Landing zone AgentCore constructs: compliant defaults for Runtime, Gateway, Memory, Code Interpreter and tool wiring.",
   "main": "src/index.ts",

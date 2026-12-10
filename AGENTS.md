@@ -35,6 +35,7 @@ The app's `cdk.json` needs the `lz` bootstrap qualifier and the `lz-workload-bou
 
 ## CDK constructs
 
+- Declare Docker build contexts with CDK image assets in the workload app. `cdk deploy` builds and publishes the image in dev and in the container pipeline. Use `lz-container-pipeline` v2 for those CI/CD builds.
 - If `aws-cdk-lib` has an L2 (or an L2 helper such as `configureLoggingDelivery`) for a resource, use it. Don't drop to the L1 because one property is missing; keep the L2 and patch that property through its `node.defaultChild` (typed L1 setters first, then `addPropertyOverride` / `addPropertyDeletionOverride`).
 - Use an L1 only when there is no L2, or the L2 can't model the case at all (e.g. a target kind outside its enum, a resource that must be conditional on a template parameter, or an L2 that adds policy you can't remove). Say why in one comment line.
 - Never use `CfnResource` when a typed `Cfn*` class exists.
@@ -64,6 +65,10 @@ and `git status` / `git diff`. Accounts (`us-east-1`, org `o-ktbmo5t852`): manag
 `team-a-dev` `704428125865` (`team-a-dev`), `team-a-tooling` `056054507392`, `team-a-stg` `784443058804`,
 `team-a-prd` `665506872158`. Always set `AWS_PAGER=""`.
 
+AgentCore Runtime is Dev-only in this landing zone. Stop Runtime pipelines at the Stg approval gate and skip Runtime
+deployments, verification, and quota increase requests for Stg and Prd. Gateway/MCP workloads that do not create a
+Runtime can use the normal approvals.
+
 ## Gotchas
 
 - The user runs `aws sso login --profile lz-admin` (management, PlatformAdmin) or `--profile team-a-dev` (Deployer).
@@ -81,6 +86,5 @@ and `git status` / `git diff`. Accounts (`us-east-1`, org `o-ktbmo5t852`): manag
 - Shared `@lz/*` packages live in CodeArtifact (`lz/packages`, `lz-package-registry` stack); publish new construct
   versions with `npm run publish:constructs`, then `npm run build:starters -- --lockfiles`.
 - Team stack names must not start with `lz-`; the SCPs protect that prefix.
-- `npm run verify:agentcore:e2e` needs the starters (`starters/agentcore/*`) deployed in `team-a-dev` (`stg`/`prd`
-  Runtime verification is skipped while AWS sub-account Runtime quotas `L-F4575653` remain `0.0`, though quota-free
-  Gateway/MCP fixtures in `stg` work). It creates and deletes synthetic Cognito users and short-lived `agentcore-e2e-*` stacks.
+- `npm run verify:agentcore:e2e` needs the starters (`starters/agentcore/*`) in `team-a-dev`. It creates and deletes
+  synthetic Cognito users and short-lived `agentcore-e2e-*` stacks. The cross-account MCP fixture in Stg is quota-free.

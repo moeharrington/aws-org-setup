@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { AGENTCORE_STARTER_RELEASE } from '../config/agentcore';
 import {
   CODEARTIFACT_DOMAIN_NAME,
   CODEARTIFACT_NPM_SCOPE,
@@ -11,15 +12,14 @@ import {
   landingZoneConfig,
 } from '../config/landing-zone';
 
-// Builds deterministic starter seed ZIPs and `manifest.json` under `starters/releases/v1/`. Starters pull
+// Builds deterministic starter seed ZIPs and `manifest.json` under the active release directory. Starters pull
 // `@lz/agentcore-constructs` from the shared CodeArtifact registry (no vendored tarballs). Pass `--lockfiles` (with
 // `AWS_PROFILE=lz-admin`) to refresh starter lockfiles against CodeArtifact.
 
 const ROOT = resolve(__dirname, '..');
 const CONSTRUCTS_DIR = join(ROOT, 'packages', 'agentcore-constructs');
 const STARTERS_DIR = join(ROOT, 'starters', 'agentcore');
-const RELEASE_VERSION = 'v1';
-const RELEASE_DIR = join(ROOT, 'starters', 'releases', RELEASE_VERSION);
+const RELEASE_DIR = join(ROOT, 'starters', 'releases', AGENTCORE_STARTER_RELEASE);
 const PATTERNS = ['governed-mcp', 'user-context-agent', 'event-driven-agent', 'approval-agent'] as const;
 const EXCLUDED = new Set(['node_modules', 'cdk.out', '.cdk.staging', '_bundle', 'release-manifest.json', 'vendor']);
 
@@ -55,21 +55,30 @@ try {
   };
 
   const startersManifest: Record<string, { zip: string; sha256: string }> = {};
+  const libraryVersions = new Set<string>();
+  const recordStarter = (pattern: string, zipName: string, zipPath: string) => {
+    const lockfile = JSON.parse(execFileSync('unzip', ['-p', zipPath, 'package-lock.json'], { encoding: 'utf8' }));
+    const version = lockfile.packages?.[`node_modules/${constructsPkg.name}`]?.version;
+    if (!version) throw new Error(`${zipName} does not pin ${constructsPkg.name} in its lockfile`);
+    libraryVersions.add(version);
+    startersManifest[pattern] = { zip: zipName, sha256: sha256(zipPath) };
+  };
 
   for (const pattern of PATTERNS) {
     const starterDir = join(STARTERS_DIR, pattern);
     const zipName = `${pattern}.zip`;
     const zipPath = join(RELEASE_DIR, zipName);
     if (onlyArg && onlyArg !== pattern && existsSync(zipPath)) {
-      startersManifest[pattern] = { zip: zipName, sha256: sha256(zipPath) };
+      recordStarter(pattern, zipName, zipPath);
       continue;
     }
     rmSync(join(starterDir, 'vendor'), { recursive: true, force: true });
     writeFileSync(join(starterDir, '.npmrc'), `${CODEARTIFACT_NPM_SCOPE}:registry=${registry}\n`);
 
     const lockPath = join(starterDir, 'package-lock.json');
-    const lockNeedsRefresh =
-      refreshLockfiles || !existsSync(lockPath) || readFileSync(lockPath, 'utf8').includes('file:vendor/');
+    const hasLock = existsSync(lockPath);
+    const legacyLock = hasLock && readFileSync(lockPath, 'utf8').includes('file:vendor/');
+    const lockNeedsRefresh = refreshLockfiles || !hasLock || legacyLock;
 
     const starterPkgPath = join(starterDir, 'package.json');
     const starterPkg = JSON.parse(readFileSync(starterPkgPath, 'utf8'));
@@ -79,7 +88,7 @@ try {
     }
 
     if (lockNeedsRefresh) {
-      rmSync(lockPath, { force: true });
+      if (legacyLock) rmSync(lockPath);
       execFileSync('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund', '--no-progress'], {
         cwd: starterDir,
         stdio: 'inherit',
@@ -107,12 +116,13 @@ try {
     walk(zipStage);
     rmSync(zipPath, { force: true });
     execFileSync('zip', ['-X', '-q', zipPath, ...files], { cwd: zipStage });
-    startersManifest[pattern] = { zip: zipName, sha256: sha256(zipPath) };
+    recordStarter(pattern, zipName, zipPath);
   }
 
+  const versions = [...libraryVersions].sort();
   const manifest = {
-    version: RELEASE_VERSION,
-    library: { package: constructsPkg.name, version: constructsPkg.version, registry },
+    version: AGENTCORE_STARTER_RELEASE,
+    library: { package: constructsPkg.name, ...(versions.length === 1 ? { version: versions[0] } : { versions }), registry },
     starters: startersManifest,
   };
   writeFileSync(join(RELEASE_DIR, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);

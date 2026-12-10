@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CustomResource, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import { AssetStaging, CustomResource, Duration, FileAssetPackaging, Names, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
 import { AnyPrincipal, PolicyStatement, type IRole } from 'aws-cdk-lib/aws-iam';
 import { Architecture, Code, Function, Runtime } from 'aws-cdk-lib/aws-lambda';
 import { LogGroup, RetentionDays } from 'aws-cdk-lib/aws-logs';
@@ -7,6 +9,7 @@ import { BlockPublicAccess, Bucket, BucketEncryption, ObjectOwnership } from 'aw
 import {
   CfnPortfolioPrincipalAssociation,
   CloudFormationProduct,
+  CloudFormationTemplate,
   Portfolio,
   ProductStackHistory,
   type ProductStack,
@@ -22,7 +25,7 @@ import {
   type LandingZoneConfig,
 } from '../config/landing-zone';
 import { AgentCoreStarterProduct } from './catalog/agentcore-starter-product';
-import { PipelineProduct } from './catalog/pipeline-product';
+import { ContainerPipelineProduct, PipelineProduct } from './catalog/pipeline-product';
 import { RepositoryProduct } from './catalog/repository-product';
 import { VpcEndpointProduct } from './catalog/vpc-endpoint-product';
 
@@ -47,34 +50,40 @@ export const CATALOG_PRODUCTS = {
       'CI/CD for a repository with a CDK app: Dev on push, Stg and Prd after approval, optional check stages. ' +
       'Terminating the product deletes the pipeline only.',
   },
-  governedMcp: {
-    name: 'lz-governed-mcp',
+  containerPipeline: {
+    name: 'lz-container-pipeline',
     version: 'v2',
     previousVersions: ['v1'],
+    description: 'AgentCore CI/CD for apps with CDK Docker image assets. Dev on push, Stg and Prd after approval.',
+  },
+  governedMcp: {
+    name: 'lz-governed-mcp',
+    version: 'v3',
+    previousVersions: ['v1', 'v2'],
     description:
       'AgentCore P1 starter (Governed MCP service): seeds a retained repository consuming @lz/agentcore-constructs from ' +
       'CodeArtifact and wires a validated Dev/Stg/Prd pipeline.',
   },
   userContextAgent: {
     name: 'lz-user-context-agent',
-    version: 'v2',
-    previousVersions: ['v1'],
+    version: 'v3',
+    previousVersions: ['v1', 'v2'],
     description:
       'AgentCore P2 starter (Interactive user-context agent): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   eventDrivenAgent: {
     name: 'lz-event-driven-agent',
-    version: 'v2',
-    previousVersions: ['v1'],
+    version: 'v3',
+    previousVersions: ['v1', 'v2'],
     description:
       'AgentCore P3 starter (Event-driven agent with DLQ & idempotency): seeds a retained repository consuming @lz/agentcore-constructs ' +
       'from CodeArtifact and wires a ZIP-packaging Dev/Stg/Prd pipeline. Needs bedrock-runtime and bedrock-agentcore.gateway endpoints.',
   },
   approvalAgent: {
     name: 'lz-approval-agent',
-    version: 'v2',
-    previousVersions: ['v1'],
+    version: 'v3',
+    previousVersions: ['v1', 'v2'],
     description:
       'AgentCore P4 starter (Human-approval workflow): seeds a retained repository with separated proposal, Cognito approver ' +
       'decision, and single-use ACID executor on @lz/agentcore-constructs, plus a ZIP-packaging Dev/Stg/Prd pipeline.',
@@ -207,6 +216,7 @@ export class ServiceCatalogStack extends Stack {
     this.productStacks = {
       repository: new RepositoryProduct(this, 'RepositoryProduct'),
       pipeline: new PipelineProduct(this, 'PipelineProduct'),
+      containerPipeline: new ContainerPipelineProduct(this, 'ContainerPipelineProduct'),
       governedMcp: new AgentCoreStarterProduct(this, 'GovernedMcpProduct', { assetBucket: this.seedBucket, pattern: 'governed-mcp' }),
       userContextAgent: new AgentCoreStarterProduct(this, 'UserContextAgentProduct', { assetBucket: this.seedBucket, pattern: 'user-context-agent' }),
       eventDrivenAgent: new AgentCoreStarterProduct(this, 'EventDrivenAgentProduct', { assetBucket: this.seedBucket, pattern: 'event-driven-agent' }),
@@ -216,18 +226,37 @@ export class ServiceCatalogStack extends Stack {
 
     const launchRoles = new Map<Portfolio, IRole>();
     for (const [key, definition] of Object.entries(CATALOG_PRODUCTS) as [keyof typeof CATALOG_PRODUCTS, (typeof CATALOG_PRODUCTS)[keyof typeof CATALOG_PRODUCTS]][]) {
+      const productStack = this.productStacks[key];
       const history = new ProductStackHistory(this, `${definition.name}-history`, {
-        productStack: this.productStacks[key],
+        productStack,
         currentVersionName: definition.version,
         currentVersionLocked: true,
         directory: PRODUCT_SNAPSHOT_DIRECTORY,
+      });
+      const previousVersions = definition.previousVersions.map((version) => {
+        const previous = history.versionFromSnapshot(version);
+        const wasCurrentVersion =
+          (productStack instanceof AgentCoreStarterProduct && version === 'v2') || (key === 'containerPipeline' && version === 'v1');
+        if (!wasCurrentVersion) return previous;
+
+        // Service Catalog matches versions by name and URL. ProductStack published these versions under the raw
+        // template SHA-256, while versionFromSnapshot uses the S3 Asset fingerprint of the same bytes.
+        const snapshot = join(PRODUCT_SNAPSHOT_DIRECTORY, `${Names.uniqueId(history)}.${productStack.artifactId}.${version}.product.template.json`);
+        const staged = new AssetStaging(this, `${definition.name}-${version}-template`, { sourcePath: snapshot });
+        const { httpUrl } = this.synthesizer.addFileAsset({
+          sourceHash: createHash('sha256').update(readFileSync(snapshot)).digest('hex'),
+          fileName: staged.relativeStagedPath(this),
+          packaging: FileAssetPackaging.FILE,
+          displayName: `${definition.name} ${version} template`,
+        });
+        return { ...previous, cloudFormationTemplate: CloudFormationTemplate.fromUrl(httpUrl) };
       });
       const product = new CloudFormationProduct(this, definition.name, {
         productName: definition.name,
         owner: 'Platform team',
         description: definition.description,
         productVersions: [
-          ...definition.previousVersions.map((v) => history.versionFromSnapshot(v)),
+          ...previousVersions,
           history.currentVersion(),
         ],
       });

@@ -103,7 +103,7 @@ If you use context lookups (e.g. `Vpc.fromLookup`), commit `cdk.context.json`.
 | Every IAM role carries the `lz-workload-boundary` permissions boundary | Enforced by policy; the `cdk.json` context above adds it for you. |
 | No IAM users, access keys or console passwords | Use roles. |
 | No names starting with `lz-`, `cdk-lz-` or `StackSet-lz-` (stacks, roles), and no SSM parameters under `/lz/` or `/cdk-bootstrap/lz/` | These belong to the platform. CDK derives role names from the stack name, so a stack called `lz-…` fails. |
-| No Docker: no `DockerImageAsset`, container image assets or Docker bundling | The build has no Docker. Use `Code.fromAsset(...)`, or `NodejsFunction` with `esbuild` in `devDependencies`. |
+| Build Docker images as CDK assets with `lz-container-pipeline` v2 | CDK uses the app's declared Docker context. Standard and ZIP pipelines are Docker-free. Use `Code.fromAsset(...)` or `NodejsFunction` with `esbuild` for ZIP assets. |
 | Each stage's build finishes within 30 minutes | It runs on a small ARM (Graviton) Linux build machine with Node.js 24. |
 
 ## 5. How a change reaches production
@@ -189,9 +189,25 @@ and **lz-vpc-endpoint** instances in workload accounts that need private AWS ser
   that validates `cdk.json` and synthesized templates (rejecting team VPCs, non-VPC Runtimes, and unguarded Gateways),
   builds `agent/_bundle` once per commit, and writes `release-manifest.json` (`commitId` + `agentBundleSha256`),
   verified by every deploy stage before `cdk deploy`.
-- **Sub-account Runtime quota note:** AWS sets `Total Agents per Account` (`L-F4575653`) to `0.0` on newly created
-  sub-accounts until raised by AWS Support; `lz-governed-mcp` is unaffected, while P2/P3 Runtime stages require a
-  non-zero quota in the target account (currently `team-a-dev`; `stg`/`prd` verification is skipped).
+- **ARM64 container assets:** use `new AgentRuntime(..., { runtimeName, container: { directory: 'agent' } })` with
+  `@lz/agentcore-constructs` 0.4.1 or later and the opt-in `lz-container-pipeline` v2. The directory is the app's Docker
+  context and can be anywhere in its repository.
+  Each approved stage validates its synthesized assembly, then `cdk deploy --app cdk.out` builds and publishes the
+  ARM64 asset. CDK uses the asset's source and build settings to generate the tag in the target account's immutable
+  bootstrap ECR repository. Each account builds from the same source revision and may produce a different image digest.
+  Provision `ecr.api` and `ecr.dkr` in the workload VPC. The existing S3 gateway endpoint serves the image layers.
+  Docker is enabled on the container pipeline's deploy projects.
+- **Delegated Cognito tokens:** use an Essentials or Plus pool with Managed Login v2 and enable
+  `ALLOW_TOKEN_EXCHANGE_DELEGATION` on the confidential exchange client. Request a registered downstream audience
+  and only the scopes the user token and exchange client both allow. `AgentOAuthIdentity` scopes the workload-token,
+  credential-provider and Secrets Manager grants to the paired identity and provider. The downstream service checks
+  the issued token's audience, scope, user `sub` and intermediary `act` claim.
+- **Hosted user consent:** set the Gateway's MCP version to `2025-11-25` or later. Register the portal's `/callback`
+  on the primary IdP client and the outbound provider's generated callback on the separate resource client. Configure
+  the target with `AUTHORIZATION_CODE` and the portal's `/connect/callback` as its return URL.
+- **AgentCore Runtime is Dev-only in this landing zone:** Stg and Prd have a zero Runtime quota (`L-F4575653`). Deploy
+  Runtime-based agents in `team-a-dev` and leave their Stg and Prd approval gates unapproved. Gateway/MCP workloads
+  that do not create a Runtime, including `lz-governed-mcp`, can use the usual Stg and Prd approvals.
 
 ### Upgrading, rollback, incident response, and retention
 

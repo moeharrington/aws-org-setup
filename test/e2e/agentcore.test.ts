@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,9 @@ import * as cdkLambda from 'aws-cdk-lib/aws-lambda';
 import {
   BedrockAgentCoreClient,
   CreateEventCommand,
+  EvaluateCommand,
+  GetResourceOauth2TokenCommand,
+  GetWorkloadAccessTokenForJWTCommand,
   InvokeAgentRuntimeCommand,
   InvokeCodeInterpreterCommand,
   ListEventsCommand,
@@ -24,6 +27,9 @@ import {
   BedrockAgentCoreControlClient,
   CreateCodeInterpreterCommand,
   DeleteMemoryCommand,
+  GetAgentRuntimeCommand,
+  GetConsentPortalCommand,
+  GetOnlineEvaluationConfigCommand,
 } from '@aws-sdk/client-bedrock-agentcore-control';
 import {
   CloudFormationClient,
@@ -51,6 +57,7 @@ import {
   AdminDeleteUserCommand,
   AdminSetUserPasswordCommand,
   CognitoIdentityProviderClient,
+  DescribeUserPoolClientCommand,
   InitiateAuthCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
@@ -1313,4 +1320,256 @@ describe('Wave 3: Cross-account MCP tools (team-a-dev -> team-a-stg) & A2A super
     const stgSession = await mcp(stgOut.GatewayUrl, stgAdmin);
     assert.equal(toolResult(await stgSession.callTool('catalog___get_partner_catalog', { sku: 'SKU-777' })), undefined);
   });
+});
+
+test('Wave 4: the CDK ARM64 image asset runs in the dev VPC behind an IAM Gateway', {
+  skip: process.env.AGENTCORE_E2E_CONTAINER !== '1' || ACCOUNT !== 'team-a-dev',
+  timeout: 900_000,
+}, async () => {
+  const { Account: account } = await new STSClient({ region, credentials: admin }).send(new GetCallerIdentityCommand({}));
+  const stackName = `agentcore-e2e-container-${randomUUID().slice(0, 8)}`;
+  const outdir = mkdtempSync(join(tmpdir(), `${stackName}-`));
+  const cfn = new CloudFormationClient({ region, credentials: admin });
+  const cdk = (operation: string, ...options: string[]) =>
+    execFileSync('npx', [
+      'cdk', operation, stackName, '--app', 'node --import tsx test/e2e/fixtures/agentcore-container-app.ts',
+      '--output', outdir, '--profile', 'team-a-dev', ...options,
+    ], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        AWS_PAGER: '',
+        LZ_TARGET_ACCOUNT: account,
+        LZ_REGION: region,
+        LZ_STAGE: 'dev',
+        LZ_CONTAINER_PROBE_STACK: stackName,
+      },
+    });
+
+  let runtimeId: string | undefined;
+  try {
+    cdk('deploy', '--require-approval', 'never');
+    const { Stacks } = await cfn.send(new DescribeStacksCommand({ StackName: stackName }));
+    const fixture = Object.fromEntries(Stacks![0].Outputs!.map(({ OutputKey, OutputValue }) => [OutputKey!, OutputValue!]));
+    runtimeId = fixture.RuntimeId;
+    const control = new BedrockAgentCoreControlClient({ region, credentials: admin });
+    const deployed = await control.send(new GetAgentRuntimeCommand({ agentRuntimeId: runtimeId }));
+    assert.equal(deployed.networkConfiguration?.networkMode, 'VPC');
+    const assets = JSON.parse(readFileSync(join(outdir, `${stackName}.assets.json`), 'utf8'));
+    const imageHash = Object.keys(assets.dockerImages)[0];
+    assert.match(imageHash, /^[0-9a-f]{64}$/);
+    assert.equal(assets.dockerImages[imageHash].source.platform, 'linux/arm64');
+    assert.equal(deployed.agentRuntimeArtifact?.containerConfiguration?.containerUri,
+      `${account}.dkr.ecr.${region}.amazonaws.com/cdk-lz-container-assets-${account}-${region}:${imageHash}`);
+
+    const caller = await assumeRole({ RoleArn: fixture.CallerRoleArn, RoleSessionName: 'agentcore-e2e-container' }, admin);
+    const result = await signedPost(invocationsUrl(fixture.GatewayUrl, 'agent'), {}, caller);
+    assert.equal(result.status, 200, result.text);
+    assert.deepEqual(result.body, { architecture: 'arm64' });
+    assert.equal(await invokeRuntimeDirectly(admin, fixture.RuntimeArn), 'AccessDeniedException');
+  } finally {
+    try {
+      cdk('destroy', '--force');
+      if (runtimeId) {
+        const logs = new CloudWatchLogsClient({ region, credentials: admin });
+        await logs.send(new DeleteLogGroupCommand({ logGroupName: `/aws/bedrock-agentcore/runtimes/${runtimeId}-DEFAULT` }))
+          .catch((error: Error) => { if (error.name !== 'ResourceNotFoundException') throw error; });
+      }
+    } finally {
+      rmSync(outdir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Wave 4: a custom evaluator scores a synthetic trace and its online configuration reads back', {
+  skip: !process.env.AGENTCORE_E2E_EVALUATION || ACCOUNT !== 'team-a-dev',
+}, async () => {
+  const { outputs: fixtures } = await starterContext(ACCOUNT, ['agentcore-e2e-evaluation']);
+  const { EvaluatorId, OnlineEvaluationId } = fixtures['agentcore-e2e-evaluation'];
+  const control = new BedrockAgentCoreControlClient({ region, credentials: admin });
+  const config = await control.send(new GetOnlineEvaluationConfigCommand({ onlineEvaluationConfigId: OnlineEvaluationId }));
+  assert.equal(config.status, 'ACTIVE');
+  assert.equal(config.executionStatus, 'DISABLED');
+  assert.equal(config.rule?.samplingConfig?.samplingPercentage, 0.01);
+
+  const client = new BedrockAgentCoreClient({ region, credentials: admin });
+  const now = BigInt(Date.now()) * 1_000_000n;
+  const messages = (role: string, content: string) => JSON.stringify([{ role, parts: [{ type: 'text', content }] }]);
+  const scored = await client.send(new EvaluateCommand({
+    evaluatorId: EvaluatorId,
+    evaluationInput: { sessionSpans: [{
+      traceId: randomBytes(16).toString('hex'),
+      spanId: randomBytes(8).toString('hex'),
+      name: 'invoke_agent Wave4Probe',
+      kind: 1,
+      startTimeUnixNano: now.toString(),
+      endTimeUnixNano: (now + 1_000_000n).toString(),
+      scope: { name: 'strands.telemetry.tracer' },
+      resource: { attributes: { 'service.name': 'Wave4Probe' } },
+      attributes: {
+        'session.id': randomUUID(),
+        'gen_ai.operation.name': 'invoke_agent',
+        'gen_ai.input.messages': messages('user', 'What is two plus two?'),
+        'gen_ai.output.messages': messages('assistant', 'Two plus two is four.'),
+      },
+    }] },
+  }));
+  assert.equal(scored.evaluationResults?.[0]?.label, 'Relevant');
+});
+
+test('Wave 4: the account Registry discovers an AgentCore Gateway in draft status', {
+  skip: !process.env.AGENTCORE_E2E_REGISTRY || ACCOUNT !== 'team-a-dev',
+}, async () => {
+  const { outputs: fixtures } = await starterContext(ACCOUNT, ['agentcore-e2e-registry']);
+  const registryId = fixtures['agentcore-e2e-registry'].RegistryId;
+  const records = JSON.parse(execFileSync('aws', [
+    'agent-registry-control', 'list-registry-records', '--registry-id', registryId, '--region', region,
+  ], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      AWS_PAGER: '',
+      AWS_ACCESS_KEY_ID: admin.accessKeyId,
+      AWS_SECRET_ACCESS_KEY: admin.secretAccessKey,
+      AWS_SESSION_TOKEN: admin.sessionToken,
+    },
+  })).registryRecords as Array<{
+    createdByAutoDetection: boolean;
+    recordType: string;
+    status: string;
+    provenanceSummaryList: Array<{ relation: string; sourceType: string }>;
+  }>;
+  assert.ok(records.some(record => record.createdByAutoDetection && record.recordType === 'GATEWAY' &&
+    record.status === 'DRAFT' && record.provenanceSummaryList.some(source =>
+      source.relation === 'DETECTED_FROM' && source.sourceType === 'AWS::BedrockAgentCore::Gateway')),
+  'Expected an auto-detected draft Gateway record with AgentCore provenance');
+});
+
+test('Wave 4: the Cognito token exchange preserves the user, audience, scope and actor', {
+  skip: !process.env.AGENTCORE_E2E_OAUTH || ACCOUNT !== 'team-a-dev',
+}, async (t) => {
+  const { outputs: fixtures } = await starterContext(ACCOUNT, ['agentcore-e2e-identity']);
+  const fixture = fixtures['agentcore-e2e-identity'];
+  const control = new BedrockAgentCoreControlClient({ region, credentials: admin });
+  const portal = await control.send(new GetConsentPortalCommand({ consentPortalIdentifier: fixture.PortalId }));
+  assert.equal(portal.status, 'ACTIVE');
+  const redirectUri = `${fixture.PortalUrl}/callback`;
+  const cognito = new CognitoIdentityProviderClient({ region, credentials: admin });
+  const { UserPoolClient: appClient } = await cognito.send(new DescribeUserPoolClientCommand({
+    UserPoolId: fixture.PoolId, ClientId: fixture.PortalClientId,
+  }));
+  assert.ok(appClient?.ClientSecret);
+  assert.ok(appClient.CallbackURLs?.includes(redirectUri));
+  const user = { UserPoolId: fixture.PoolId, Username: `wave4-${randomBytes(9).toString('hex')}` };
+  const password = `W4a!${randomBytes(20).toString('hex')}`;
+  await cognito.send(new AdminCreateUserCommand({ ...user, MessageAction: 'SUPPRESS' }));
+  try {
+    await cognito.send(new AdminSetUserPasswordCommand({ ...user, Password: password, Permanent: true }));
+    const audience = 'https://records.wave4.example';
+    const scope = `${audience}/read`;
+    const verifier = randomBytes(32).toString('base64url');
+    const state = randomUUID();
+    const url = new URL('/login', fixture.CognitoDomain);
+    url.search = new URLSearchParams({
+      client_id: fixture.PortalClientId, redirect_uri: redirectUri, response_type: 'code',
+      code_challenge: createHash('sha256').update(verifier).digest('base64url'),
+      code_challenge_method: 'S256', scope: `openid ${scope}`, state,
+    }).toString();
+    const login = await fetch(url, { redirect: 'manual' });
+    assert.equal(login.status, 200, 'Expected the Cognito Managed Login form');
+    const cookies = login.headers.getSetCookie().map(value => value.split(';', 1)[0]).join('; ');
+    const form = await login.text();
+    const csrf = form.match(/<input\b[^>]*\bname=["']csrf["'][^>]*>/i)?.[0]?.match(/\bvalue=["']([^"']+)["']/i)?.[1];
+    assert.ok(csrf, 'Expected Cognito form state');
+    const signIn = await fetch(url, {
+      method: 'POST', redirect: 'manual', headers: { cookie: cookies, referer: url.href, origin: url.origin },
+      body: new URLSearchParams({ csrf, username: user.Username, password, cognitoAsfData: '' }),
+    });
+    assert.equal(signIn.status, 302);
+    const callback = new URL(signIn.headers.get('location')!);
+    assert.equal(callback.origin + callback.pathname, redirectUri);
+    assert.equal(callback.searchParams.get('state'), state);
+    const code = callback.searchParams.get('code');
+    assert.ok(code, 'Expected a Cognito authorization code');
+    const signedIn = await fetch(new URL('/oauth2/token', fixture.CognitoDomain), {
+      method: 'POST',
+      headers: { authorization: 'Basic ' + Buffer.from(`${fixture.PortalClientId}:${appClient.ClientSecret}`).toString('base64') },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirectUri }),
+    });
+    assert.equal(signedIn.status, 200);
+    const { access_token: inbound } = await signedIn.json() as { access_token: string };
+    const claims = (token: string) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    assert.ok(claims(inbound).scope.split(' ').includes(scope));
+    const caller = await assumeRole({ RoleArn: fixture.TokenCallerRoleArn, RoleSessionName: 'agentcore-e2e-obo' }, admin);
+    const identity = new BedrockAgentCoreClient({ region, credentials: caller });
+    const { workloadAccessToken } = await identity.send(new GetWorkloadAccessTokenForJWTCommand({
+      workloadName: fixture.WorkloadName, userToken: inbound,
+    }));
+    const { accessToken } = await identity.send(new GetResourceOauth2TokenCommand({
+      workloadIdentityToken: workloadAccessToken,
+      resourceCredentialProviderName: fixture.ProviderName,
+      oauth2Flow: 'ON_BEHALF_OF_TOKEN_EXCHANGE',
+      scopes: [scope],
+      audiences: [audience],
+      customParameters: { subject_token_type: 'urn:ietf:params:oauth:token-type:access_token' },
+    }));
+    assert.ok(accessToken, 'Expected a downstream access token');
+    const downstream = claims(accessToken);
+    assert.equal(downstream.sub, claims(inbound).sub);
+    assert.ok([downstream.aud].flat().includes(audience));
+    assert.equal(downstream.scope, scope);
+    assert.equal(downstream.act?.sub, fixture.TokenClientId);
+
+    const browserModule = process.env.AGENTCORE_E2E_CONSENT_BROWSER;
+    await t.test('the hosted portal grants 3LO access to the protected Gateway target', { skip: !browserModule }, async () => {
+      const { chromium } = require(browserModule!);
+      const direct = await fetch(fixture.RecordApi);
+      assert.equal(direct.status, 401);
+      const version = '2025-11-25';
+      const gateway = await bearerMcp(fixture.GatewayUrl, inbound, { 'mcp-protocol-version': version }, version);
+      const tool = 'records___get_record';
+      const before = await gateway.callTool(tool, {});
+      assert.doesNotMatch(before.text, /wave4-synthetic/);
+
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        const portalHost = new URL(fixture.PortalUrl).hostname;
+        const cognitoHost = new URL(fixture.CognitoDomain).hostname;
+        page.setDefaultTimeout(30_000);
+        const signIn = async (loginPage: typeof page) => {
+          assert.equal(new URL(loginPage.url()).hostname, cognitoHost);
+          await loginPage.locator('input[name=username]').fill(user.Username);
+          await loginPage.locator('input[name=password]').fill(password);
+          await loginPage.locator('button[type=submit],input[type=submit]').first().click();
+        };
+
+        await page.goto(fixture.PortalUrl, { waitUntil: 'domcontentloaded' });
+        if (new URL(page.url()).hostname !== cognitoHost) {
+          const signInLink = page.getByRole('button', { name: /sign in|log in/i })
+            .or(page.getByRole('link', { name: /sign in|log in/i }));
+          await signInLink.first().click();
+        }
+        await page.waitForURL((url: URL) => url.hostname === cognitoHost);
+        await signIn(page);
+        await page.waitForURL((url: URL) => url.hostname === portalHost && url.pathname !== '/callback');
+        const connect = page.getByRole('button', { name: /^connect$/i }).or(page.getByRole('link', { name: /^connect$/i }));
+        if (!(await connect.first().isVisible())) await page.reload({ waitUntil: 'domcontentloaded' });
+        await connect.first().click();
+        const authorize = context.pages().find((other: typeof page) => other !== page) ?? page;
+        await authorize.waitForLoadState('domcontentloaded');
+        if (new URL(authorize.url()).hostname === cognitoHost && await authorize.locator('input[name=username]').count()) {
+          await signIn(authorize);
+        }
+        await page.getByText(/^connected$/i).first().waitFor();
+        const after = await gateway.callTool(tool, {});
+        assert.match(after.text, /wave4-synthetic/);
+      } finally {
+        await browser.close();
+      }
+    });
+  } finally {
+    await cognito.send(new AdminDeleteUserCommand(user));
+  }
 });

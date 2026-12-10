@@ -84,6 +84,8 @@ export interface AgentGatewayProps {
   readonly gatewayName: string;
   /** `mcp` publishes tools; `http` fronts agent Runtimes. */
   readonly protocol: 'mcp' | 'http';
+  /** Authorization-code targets require MCP 2025-11-25 or later. */
+  readonly mcpVersions?: agentcore.MCPProtocolVersion[];
   /** @default AWS IAM (SigV4) */
   readonly authorizer?: agentcore.IGatewayAuthorizerConfig;
   readonly interceptors?: agentcore.IInterceptor[];
@@ -122,6 +124,9 @@ export class AgentGateway extends Construct {
       props.policyEngine ?? new agentcore.PolicyEngine(this, 'PolicyEngine', { policyEngineName: snake(props.gatewayName) });
     this.gateway = new agentcore.Gateway(this, 'Gateway', {
       gatewayName: props.gatewayName,
+      protocolConfiguration: props.mcpVersions
+        ? agentcore.GatewayProtocol.mcp({ supportedVersions: props.mcpVersions })
+        : undefined,
       authorizerConfiguration: props.authorizer ?? agentcore.GatewayAuthorizer.usingAwsIam(),
       policyEngineConfiguration: { policyEngine: this.policyEngine, mode: agentcore.PolicyEngineMode.ENFORCE },
       interceptorConfigurations: props.interceptors,
